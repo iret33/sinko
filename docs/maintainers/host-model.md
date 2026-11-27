@@ -153,8 +153,7 @@ after seeing the app use it). The behaviour is evidence the name alone does not 
    This is stricter than step 1 on purpose: no person reads the line first.
 4. **How it blocks.** A Pi-hole deny rule, the regular expression `(^|\.)zone$`, in the app's own group `pb-svc-<id>`, with
    the comment `pb-learned:<id> <day>`. It follows the app's block and allow by itself, needs no gravity run and takes
-   effect at once; after a look that learned something the box's DNS cache is cleared once (`SIGHUP` to FTL, never a
-   restart: see `clear_dns_cache`). `Controller` still makes
+   effect at once, with nothing cleared or restarted (architecture.md, *A rule change never stops DNS*). `Controller` still makes
    every rule of the parent's: the learner adds only its own. `setup` and the self-heal leave learned rules alone, `sinko
    remove` deletes them, and a backup and restore carry them like any other rule.
 5. **Switching it on and taking a name back.** `sudo sinko learn on|off|status|list|forget NAME`. The switch is the new

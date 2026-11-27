@@ -2531,62 +2531,18 @@ class ClockHoldTests(Fixture):
         self.assertIsInstance(seen["controller"].__self__, pb.ClockGuard)
 
 
-class ClearCacheTests(unittest.TestCase):
-    """Clearing the box's DNS cache must never stop DNS: a signal to FTL, found with care, instead of a restart."""
+class NothingStopsDnsTests(unittest.TestCase):
+    """A rule change never restarts Pi-hole (3.3.2) nor signals it (3.3.3): on a small board either one left every device at
+    home without answers for a while (architecture.md, "A rule change never stops DNS")."""
 
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.proc = os.path.join(tmp.name, "proc")
-        self.pid_file = os.path.join(tmp.name, "pihole-FTL.pid")
-        os.mkdir(self.proc)
-
-    def process(self, pid, name, parent=1):
-        os.mkdir(os.path.join(self.proc, str(pid)))
-        with open(os.path.join(self.proc, str(pid), "comm"), "w") as fh:
-            fh.write(name + "\n")
-        with open(os.path.join(self.proc, str(pid), "status"), "w") as fh:
-            fh.write("Name:\t%s\nState:\tS (sleeping)\nPPid:\t%d\n" % (name, parent))
-
-    def pid(self):
-        return pb.ftl_pid(self.pid_file, self.proc)
-
-    def test_the_pid_file_is_believed_when_it_names_ftl(self):
-        self.process(812, "pihole-FTL")
-        with open(self.pid_file, "w") as fh:
-            fh.write("812\n")
-        self.assertEqual(self.pid(), 812)
-
-    def test_a_stale_pid_file_is_not_believed_and_the_main_ftl_is_found_not_a_helper(self):
-        self.process(40, "sshd")
-        self.process(900, "pihole-FTL", parent=1)
-        self.process(450, "pihole-FTL", parent=900)          # a TCP helper with a lower id after the ids wrapped
-        with open(self.pid_file, "w") as fh:
-            fh.write("40\n")
-        self.assertEqual(self.pid(), 900)
-
-    def test_no_ftl_at_all(self):
-        self.process(40, "sshd")
-        self.assertIsNone(self.pid())
-        with open(self.pid_file, "w") as fh:
-            fh.write("garbage")
-        self.assertIsNone(self.pid())
-
-    def test_the_cache_is_cleared_with_sighup_and_never_with_a_restart(self):
-        sent = []
-        self.assertTrue(pb.clear_dns_cache(pid_of=lambda: 812, send=lambda pid, sig: sent.append((pid, sig))))
-        self.assertEqual(sent, [(812, pb.signal.SIGHUP)])
-        self.assertFalse(pb.clear_dns_cache(pid_of=lambda: None, send=lambda pid, sig: sent.append((pid, sig))))
-        self.assertEqual(len(sent), 1, "nothing is signalled when FTL was not found")
-
-        def refused(pid, sig):
-            raise PermissionError(1, "Operation not permitted")
-        self.assertFalse(pb.clear_dns_cache(pid_of=lambda: 812, send=refused))
+    def test_neither_the_program_nor_the_page_asks_for_a_restart_or_sends_a_signal(self):
         with open(os.path.join(ROOT, "bin", "sinko")) as fh:
             code = fh.read()
-        self.assertNotIn('request("POST", "/api/action/restartdns"', code, "the box program never restarts DNS")
+        self.assertNotIn("/api/action/restartdns", code)
+        self.assertNotIn("SIGHUP", code)
+        self.assertNotIn("reloaddns", code)
         with open(os.path.join(ROOT, "web", "app.js")) as fh:
-            self.assertNotIn("/api/action/restartdns", fh.read(), "nor does the page")
+            self.assertNotIn("/api/action/restartdns", fh.read())
 
 
 class RateLimitTests(unittest.TestCase):

@@ -68,7 +68,6 @@ class Fixture(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
         self.api = pb.Api("http://127.0.0.1:%d" % self.httpd.server_port, password=mock_pihole.PASSWORD)
         self.api.login()
-        self.api.cache_flusher = lambda: True          # never a signal to a real process from a test
         self.catalog = pb.load_catalog(LISTS)
         self.ctl = pb.Controller(self.api, self.catalog, "https://lists.example/l")
         self.ctl.setup(run_gravity=False)
@@ -100,16 +99,15 @@ class WhatIsLearned(Fixture):
         self.block("tiktok")
         self.lookup("tiktok.com", "GRAVITY", ago=30)
         self.lookup("tiktok-minis.us", ago=25)
-        flushes = []
-        self.api.cache_flusher = lambda: flushes.append(1) or True
-        actions = self.look()
+        with mock.patch.object(pb.os, "kill") as kill:
+            actions = self.look()
         self.assertEqual(self.zones(), ["tiktok-minis.us"])
         rule = next(d for d in self.store.domains if d["comment"] and d["comment"].startswith("pb-learned:"))
         self.assertEqual((rule["type"], rule["kind"], rule["domain"]), ("deny", "regex", r"(^|\.)tiktok-minis\.us$"))
         self.assertEqual(rule["comment"], "pb-learned:tiktok " + self.day)
         self.assertEqual(rule["groups"], [self.api.group_map()["pb-svc-tiktok"]["id"]])
         self.assertTrue(rule["enabled"])
-        self.assertEqual(len(flushes), 1, "an answer the box already holds must not outlive the rule")
+        self.assertEqual(kill.call_args_list, [], "a learned rule applies at once: no signal to FTL")
         self.assertEqual(self.store.dns_restarts, 0, "and DNS is never restarted for it: every device at home would wait meanwhile")
         self.assertTrue(any("tiktok-minis.us" in a for a in actions), actions)
 

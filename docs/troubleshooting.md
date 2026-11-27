@@ -38,10 +38,11 @@ The usual causes:
 
 Every device at home asks the box for every address, so whatever stops the box's answers stops everybody's internet.
 
-- **Update to 3.3.2 or later** (*My box*, *Update now*). Before 3.3.2 the box restarted its address service for a moment
+- **Update to 3.3.3 or later** (*My box*, *Update now*). Before 3.3.2 the box restarted its address service for a moment
   after every change of the rules: every Allow or Block, the big key, the start and end of bedtime and of every break, and
   each time it learned a new address of a blocked app. With full block lists on a small board that took long enough for
-  pages and calls to fail on every device. 3.3.2 never restarts it for a change of the rules.
+  pages and calls to fail on every device. 3.3.2 stopped the restart but still asked the service to reload, which on a small
+  board held up every device's lookups for a second or two after each change; 3.3.3 does neither.
 - **The router is in the list of children's devices.** If the router hands out its own address and asks the box for every
   device, it can appear in *Add device* as the busiest device, and once added, bedtime and **Turn internet off** reach the
   whole home. 3.3.2 no longer offers it and says so at the top of the page when it was added; remove it under *Children's
