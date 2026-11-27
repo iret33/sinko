@@ -5418,7 +5418,8 @@ class Scheduler:
                 self.api.login()
             if self.catalog is None:
                 self.catalog = self._load_catalog()
-            ctl = Controller(self.api, self.catalog, clock_trusted=self.clock.trusted, switches=self.switches)
+            ctl = Controller(self.api, self.catalog, clock_trusted=self.clock.trusted)
+            ctl.switches = self.switches
             try:
                 ctl.tick()
             finally:
