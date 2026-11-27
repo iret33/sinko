@@ -258,7 +258,7 @@ fewer than `MAX_RULES` (200). Pi-hole's privacy level hides names or clients: no
 A learned rule is a deny **regex** `(^|\.)<zone with dots escaped>$` in group `pb-svc-<A>` (so it blocks exactly while *A*
 is blocked), enabled, comment `pb-learned:<A> <YYYY-MM-DD>` (box time). Taking one back (`sinko learn forget NAME`) keeps
 the rule, switched off, with comment `pb-learned-no:<A> <day>`, so it is never learned again. After a look that learned
-something the DNS cache is cleared once. `setup` and the self-heal leave both kinds alone; `remove` deletes both; backup and
+something the DNS cache is cleared once (see *Clearing the DNS cache*). `setup` and the self-heal leave both kinds alone; `remove` deletes both; backup and
 restore carry them like any rule. Nothing about it is sent anywhere.
 
 The page reads the rules with the rest of its model (`GET /api/domains`, `PBCore.learnedRules`; `tests/fixtures/learned-rule-cases.json`
@@ -445,6 +445,36 @@ for a change of the terms that a parent should see again.
 and the state cleared. The page warns that the children's internet stops while the box is off. **A request that arrives
 while an update runs is dropped** (marker stored as handled, cleared, logged), never held and never fired later; the page
 disables the two buttons while an update runs or is requested, and withdraws an unanswered request.
+
+## Clearing the DNS cache, and what must never stop DNS
+
+The box is the only DNS server of the home: whatever stops FTL stops the internet of every device, the parents' included.
+
+* **Never `POST /api/action/restartdns`.** It ends FTL and starts it again (`restart_ftl`), and until FTL is back no lookup
+  is answered: over 3 seconds on a fast computer with a small Pi-hole (measured on FTL 6.7), much longer on an Orange Pi
+  with full block lists and a day of history to load. Up to 3.3.1 the page and the scheduler called it after every rule
+  change (every Allow or Block, the big key, every bedtime and timer edge, every look that learned something), so the whole
+  home's internet dropped again and again. `tests/test_maintenance.py` fails if the call comes back in `bin/sinko` or
+  `web/app.js`, and the mock counts it (`dns_restarts`, which every test expects to stay 0).
+* **The cache is cleared with `SIGHUP`** (`clear_dns_cache`, what `pihole reloaddns` sends): FTL empties its cache and reads
+  its lists and groups again while it keeps answering. Only root can send it, so only the scheduler does: after its own rule
+  changes (`Controller.apply`, the learner) and on the first pass after somebody else switched one, the page, the app or
+  Pi-hole's own pages (`rule_switches`: `pb-offline` and every `pb-svc-*` enabled flag, compared from pass to pass; the first
+  pass after a start only looks). FTL's process comes from `/run/pihole-FTL.pid`, believed only when `/proc/<pid>/comm` is
+  `pihole-FTL`, else from `/proc` (the FTL whose parent is not FTL: it forks a helper for every TCP connection). Not found
+  or not allowed: nothing is sent, and the rule change stands. A block does not wait for it: FTL decides a block before it
+  looks in its cache and reads its groups again after every change through its API.
+* **Pi-hole's per-address limit** (`dns.rateLimit`, 1000 lookups in 60 s by default) refuses everything from an address past
+  it until the minute ends. A router that asks for every device (its internet DNS set to the box) and a device whose
+  blocked app retries without end both meet it. `sinko configure` (every install, update, first start of a ready-made box
+  and address change) raises the count to 10000 while the setting is exactly Pi-hole's default (`raise_rate_limit`); any
+  other value is the owner's and stays. The setting needs no restart of FTL.
+* **The router is never a child's device.** A router that asks for every device is the busiest entry of the network
+  table, so it topped the page's list to pick from; added as a child, bedtime and "Turn internet off" reached the whole
+  home. The page reads `GET /api/network/gateway` (FTL 6: the router's address and the box's own, `local`) and leaves the
+  router and the box out of the list, refuses either address typed by hand, names a router already added (its row and the
+  banner), and does not count the router's own lookups as proof that the devices use the box (the setup list then says the
+  router asks for every device). No answer from that call: nothing is held back, as before.
 
 ## Address watch
 

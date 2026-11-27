@@ -2531,5 +2531,109 @@ class ClockHoldTests(Fixture):
         self.assertIsInstance(seen["controller"].__self__, pb.ClockGuard)
 
 
+class ClearCacheTests(unittest.TestCase):
+    """Clearing the box's DNS cache must never stop DNS: a signal to FTL, found with care, instead of a restart."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proc = os.path.join(tmp.name, "proc")
+        self.pid_file = os.path.join(tmp.name, "pihole-FTL.pid")
+        os.mkdir(self.proc)
+
+    def process(self, pid, name, parent=1):
+        os.mkdir(os.path.join(self.proc, str(pid)))
+        with open(os.path.join(self.proc, str(pid), "comm"), "w") as fh:
+            fh.write(name + "\n")
+        with open(os.path.join(self.proc, str(pid), "status"), "w") as fh:
+            fh.write("Name:\t%s\nState:\tS (sleeping)\nPPid:\t%d\n" % (name, parent))
+
+    def pid(self):
+        return pb.ftl_pid(self.pid_file, self.proc)
+
+    def test_the_pid_file_is_believed_when_it_names_ftl(self):
+        self.process(812, "pihole-FTL")
+        with open(self.pid_file, "w") as fh:
+            fh.write("812\n")
+        self.assertEqual(self.pid(), 812)
+
+    def test_a_stale_pid_file_is_not_believed_and_the_main_ftl_is_found_not_a_helper(self):
+        self.process(40, "sshd")
+        self.process(900, "pihole-FTL", parent=1)
+        self.process(450, "pihole-FTL", parent=900)          # a TCP helper with a lower id after the ids wrapped
+        with open(self.pid_file, "w") as fh:
+            fh.write("40\n")
+        self.assertEqual(self.pid(), 900)
+
+    def test_no_ftl_at_all(self):
+        self.process(40, "sshd")
+        self.assertIsNone(self.pid())
+        with open(self.pid_file, "w") as fh:
+            fh.write("garbage")
+        self.assertIsNone(self.pid())
+
+    def test_the_cache_is_cleared_with_sighup_and_never_with_a_restart(self):
+        sent = []
+        self.assertTrue(pb.clear_dns_cache(pid_of=lambda: 812, send=lambda pid, sig: sent.append((pid, sig))))
+        self.assertEqual(sent, [(812, pb.signal.SIGHUP)])
+        self.assertFalse(pb.clear_dns_cache(pid_of=lambda: None, send=lambda pid, sig: sent.append((pid, sig))))
+        self.assertEqual(len(sent), 1, "nothing is signalled when FTL was not found")
+
+        def refused(pid, sig):
+            raise PermissionError(1, "Operation not permitted")
+        self.assertFalse(pb.clear_dns_cache(pid_of=lambda: 812, send=refused))
+        with open(os.path.join(ROOT, "bin", "sinko")) as fh:
+            code = fh.read()
+        self.assertNotIn('request("POST", "/api/action/restartdns"', code, "the box program never restarts DNS")
+        with open(os.path.join(ROOT, "web", "app.js")) as fh:
+            self.assertNotIn("/api/action/restartdns", fh.read(), "nor does the page")
+
+
+class RateLimitTests(unittest.TestCase):
+    """Pi-hole's per-address limit is raised once, from Pi-hole's own default only."""
+
+    def setUp(self):
+        self.values = {"dns.rateLimit.count": "1000", "dns.rateLimit.interval": "60"}
+        self.writes = []
+        for target, fake in (("ftl_config", self.get), ("ftl_set_config", self.set)):
+            patch = mock.patch.object(pb, target, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def get(self, key):
+        if key not in self.values:
+            raise subprocess.CalledProcessError(2, "pihole-FTL")       # FTL says: unknown setting
+        return self.values[key]
+
+    def set(self, key, value):
+        self.writes.append((key, value))
+        self.values[key] = value
+
+    def test_pihole_default_is_raised_and_only_once(self):
+        self.assertTrue(pb.raise_rate_limit())
+        self.assertEqual(self.writes, [("dns.rateLimit.count", "10000")])
+        self.assertFalse(pb.raise_rate_limit())
+        self.assertEqual(len(self.writes), 1)
+
+    def test_the_owners_own_limit_is_kept(self):
+        for count, interval in (("500", "60"), ("1000", "30"), ("0", "0"), ("20000", "60")):
+            self.values.update({"dns.rateLimit.count": count, "dns.rateLimit.interval": interval})
+            self.assertFalse(pb.raise_rate_limit())
+        self.assertEqual(self.writes, [])
+
+    def test_a_pihole_without_the_setting_or_that_refuses_it_is_left_as_it_is(self):
+        del self.values["dns.rateLimit.count"]
+        self.assertFalse(pb.raise_rate_limit())
+        self.values["dns.rateLimit.count"] = "1000"
+        with mock.patch.object(pb, "ftl_set_config", side_effect=subprocess.CalledProcessError(1, "pihole-FTL")):
+            self.assertFalse(pb.raise_rate_limit())
+
+    def test_configure_raises_it(self):
+        self.values["dns.hosts"] = "[ ]"
+        self.values.update({"webserver.serve_all": "true", "webserver.api.cli_pw": "true"})
+        pb.apply_pihole_settings({"SINKO_HOSTNAME": ""})
+        self.assertIn(("dns.rateLimit.count", "10000"), self.writes)
+
+
 if __name__ == "__main__":
     unittest.main()

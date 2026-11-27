@@ -42,9 +42,9 @@
       from: 'Off at', until: 'On at', nights: 'Nights', saveBedtime: 'Save bedtime', bedtimeSaved: 'Bedtime saved',
       pickNight: 'Pick at least one night.', sameTimes: 'Off and on times must be different.',
       advanced: 'Advanced settings', helpTitle: 'Setup help',
-      helpBody: 'For the rules to work, your router must send all devices to this box for DNS. In the router settings, set the DNS server to {ip} and reserve that address for the box. Then turn Wi\u2011Fi off and on again on each child\u2019s device.',
+      helpBody: 'For the rules to work, your router must send all devices to this box for DNS. In the router settings for the home network (often called LAN or DHCP), set the DNS server to {ip} and reserve that address for the box. Not the internet (WAN) DNS setting: with that, the router asks for every device itself, and the box cannot tell them apart. Then turn Wi\u2011Fi off and on again on each child\u2019s device.',
       // When the page does not know the box's number address (no /pb/box.json, and the page was opened by a name): never a name in its place.
-      helpBodyNoIp: 'For the rules to work, your router must send all devices to this box for DNS. In the router settings, set the DNS server to the box\u2019s number address (four numbers separated by dots) and reserve that address for the box. You can find the number in your router\u2019s list of connected devices: look for the box. Then turn Wi\u2011Fi off and on again on each child\u2019s device.', close: 'Close', cancel: 'Cancel', start: 'Start', add: 'Add',
+      helpBodyNoIp: 'For the rules to work, your router must send all devices to this box for DNS. In the router settings for the home network (often called LAN or DHCP), set the DNS server to the box\u2019s number address (four numbers separated by dots) and reserve that address for the box. Not the internet (WAN) DNS setting: with that, the router asks for every device itself, and the box cannot tell them apart. You can find the number in your router\u2019s list of connected devices: look for the box. Then turn Wi\u2011Fi off and on again on each child\u2019s device.', close: 'Close', cancel: 'Cancel', start: 'Start', add: 'Add',
       customMinutes: 'Or enter minutes', addHint: 'Pick your child\u2019s phone, tablet or console. Devices appear here after they have used the internet at home.',
       manual: 'Enter address by hand', addrLabel: 'MAC or IP address', nameLabel: 'Name',
       macTip: 'Tip: on the child\u2019s device, turn off \u201cPrivate Wi\u2011Fi address\u201d for your home network so it keeps the same address.',
@@ -83,6 +83,12 @@
       daysLong: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
       shadowed: 'Pi-hole has another rule for this device\u2019s address ({r}), so these settings may not apply. Remove that rule in Pi-hole admin \u203A Clients.',
       shadowedToast: '{n} added, but Pi-hole has another rule ({r}) that overrides it. Remove that rule in Pi-hole admin.',
+      routerKid: 'This is your router. Every device at home goes through it, so bedtime and Turn internet off reach everyone. Remove it and add your children\u2019s own devices.',
+      routerKidBanner: 'Your router is in the list of children\u2019s devices. Every device at home goes through it, so bedtime and Turn internet off reach everyone. Remove it under Children\u2019s devices, then add your children\u2019s own devices.',
+      boxKid: 'This is the family box itself, not a child\u2019s device. Remove it.',
+      routerAddrErr: 'That is your router\u2019s address. Rules for it would reach every device at home: add your child\u2019s own device instead.',
+      boxAddrErr: 'That is the family box\u2019s own address. Add your child\u2019s device instead.',
+      routerRelays: 'Only your router has used the box so far: it asks for every device at home, so the box cannot tell your children\u2019s devices apart. Set the router to give its devices the box\u2019s address instead (see \u201cSetup help\u201d).',
       ipv6Warn: 'This is an IPv6 address. Phones change their IPv6 privacy addresses often, so the rules would stop applying without warning. Use the device\u2019s MAC address instead if you can. Add it anyway?',
       cat: {}, langSwitch: 'العربية', minutesShort: '{n} min'
     },
@@ -106,8 +112,8 @@
       from: 'الإيقاف الساعة', until: 'التشغيل الساعة', nights: 'الليالي', saveBedtime: 'حفظ وقت النوم', bedtimeSaved: 'تم حفظ وقت النوم',
       pickNight: 'اختر ليلة واحدة على الأقل.', sameTimes: 'يجب أن يختلف وقت الإيقاف عن وقت التشغيل.',
       advanced: 'إعدادات متقدمة', helpTitle: 'مساعدة في الإعداد',
-      helpBody: 'لكي تعمل القواعد، يجب أن يوجّه جهاز الراوتر كل الأجهزة إلى صندوق العائلة لخدمة DNS. في إعدادات الراوتر، اجعل خادم DNS هو {ip} واحجز هذا العنوان للصندوق. ثم أطفئ Wi‑Fi وشغّله مجددًا على جهاز كل طفل.',
-      helpBodyNoIp: 'لكي تعمل القواعد، يجب أن يوجّه جهاز الراوتر كل الأجهزة إلى صندوق العائلة لخدمة DNS. في إعدادات الراوتر، اجعل خادم DNS هو العنوان الرقمي للصندوق (أربعة أرقام تفصل بينها نقاط) واحجز هذا العنوان للصندوق. تجد الرقم في قائمة الأجهزة المتصلة في الراوتر: ابحث عن الصندوق. ثم أطفئ Wi‑Fi وشغّله مجددًا على جهاز كل طفل.', close: 'إغلاق', cancel: 'إلغاء', start: 'ابدأ', add: 'إضافة',
+      helpBody: 'لكي تعمل القواعد، يجب أن يوجّه جهاز الراوتر كل الأجهزة إلى صندوق العائلة لخدمة DNS. في إعدادات الراوتر الخاصة بشبكة البيت (غالبًا باسم LAN أو DHCP)، اجعل خادم DNS هو {ip} واحجز هذا العنوان للصندوق. لا تضعه في إعداد DNS الخاص بالإنترنت (WAN): عندها يسأل الراوتر نيابةً عن كل الأجهزة، فلا يستطيع الصندوق التمييز بينها. ثم أطفئ Wi‑Fi وشغّله مجددًا على جهاز كل طفل.',
+      helpBodyNoIp: 'لكي تعمل القواعد، يجب أن يوجّه جهاز الراوتر كل الأجهزة إلى صندوق العائلة لخدمة DNS. في إعدادات الراوتر الخاصة بشبكة البيت (غالبًا باسم LAN أو DHCP)، اجعل خادم DNS هو العنوان الرقمي للصندوق (أربعة أرقام تفصل بينها نقاط) واحجز هذا العنوان للصندوق. لا تضعه في إعداد DNS الخاص بالإنترنت (WAN): عندها يسأل الراوتر نيابةً عن كل الأجهزة، فلا يستطيع الصندوق التمييز بينها. تجد الرقم في قائمة الأجهزة المتصلة في الراوتر: ابحث عن الصندوق. ثم أطفئ Wi‑Fi وشغّله مجددًا على جهاز كل طفل.', close: 'إغلاق', cancel: 'إلغاء', start: 'ابدأ', add: 'إضافة',
       customMinutes: 'أو أدخل عدد الدقائق', addHint: 'اختر هاتف طفلك أو جهازه اللوحي أو جهاز الألعاب. تظهر الأجهزة هنا بعد استخدامها للإنترنت في المنزل.',
       manual: 'إدخال العنوان يدويًا', addrLabel: 'عنوان MAC أو IP', nameLabel: 'الاسم',
       macTip: 'نصيحة: على جهاز الطفل، أوقف خيار «عنوان Wi‑Fi خاص» لشبكة المنزل حتى يحتفظ الجهاز بعنوان ثابت.',
@@ -145,6 +151,12 @@
       daysLong: ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'],
       shadowed: 'يوجد في Pi-hole قاعدة أخرى لعنوان هذا الجهاز ({r})، لذلك قد لا تُطبَّق هذه الإعدادات. احذف تلك القاعدة من لوحة Pi-hole ‹ العملاء.',
       shadowedToast: 'تمت إضافة {n}، لكن توجد قاعدة أخرى في Pi-hole ({r}) تتجاوزها. احذف تلك القاعدة من لوحة Pi-hole.',
+      routerKid: 'هذا هو الراوتر. كل الأجهزة في البيت تمر عبره، فوقت النوم وإيقاف الإنترنت يصلان إلى الجميع. أزله وأضف أجهزة أطفالك نفسها.',
+      routerKidBanner: 'الراوتر موجود في قائمة أجهزة الأطفال. كل الأجهزة في البيت تمر عبره، فوقت النوم وإيقاف الإنترنت يصلان إلى الجميع. أزله من «أجهزة الأطفال»، ثم أضف أجهزة أطفالك نفسها.',
+      boxKid: 'هذا صندوق العائلة نفسه، وليس جهاز طفل. أزله.',
+      routerAddrErr: 'هذا عنوان الراوتر. القواعد عليه تصل إلى كل الأجهزة في البيت: أضف جهاز طفلك نفسه بدلًا منه.',
+      boxAddrErr: 'هذا عنوان صندوق العائلة نفسه. أضف جهاز طفلك بدلًا منه.',
+      routerRelays: 'لم يستخدم الصندوق حتى الآن إلا الراوتر: فهو يسأل نيابةً عن كل الأجهزة في البيت، فلا يستطيع الصندوق التمييز بين أجهزة أطفالك. اضبط الراوتر ليعطي أجهزته عنوان الصندوق بدلًا من ذلك (راجع «مساعدة في الإعداد»).',
       ipv6Warn: 'هذا عنوان IPv6. تغيّر الهواتف عناوين IPv6 الخاصة بها كثيرًا، فتتوقف القواعد عن العمل دون تنبيه. استخدم عنوان MAC للجهاز إن أمكن. هل تريد إضافته على أي حال؟',
       cat: {}, langSwitch: 'English', minutesShort: '{n} دقيقة'
     }
@@ -558,21 +570,14 @@
       });
   }
   function q(s) { return encodeURIComponent(s); }
-  // Pi-hole keeps answers it learned before a block, so a rule change only reaches an app once that cache is cleared.
-  // Every rule change marks the box dirty; after the action, one quick resolver restart empties the cache.
-  var rulesDirty = false;
-  function flushDns() {
-    if (!rulesDirty) return Promise.resolve();
-    rulesDirty = false;
-    return call('POST', '/api/action/restartdns').catch(function () { /* the rule change itself already worked */ });
-  }
+  // A rule change applies at once: Pi-hole reads its groups again after every change through its API, and decides a block before
+  // it looks at what it remembers. The page never restarts the box's resolver to empty that memory: a restart stops it for every
+  // device at home until it is back. The box program clears it with a signal instead, on its next pass (bin/sinko, clear_dns_cache).
   function putGroup(g, enabled) {
-    rulesDirty = true;
     return call('PUT', '/api/groups/' + q(g.name), { name: g.name, comment: g.comment || '', enabled: !!enabled })
       .then(function () { g.enabled = !!enabled; });
   }
   function putClient(c, groups) {
-    rulesDirty = true;
     return call('PUT', '/api/clients/' + q(c.client), { comment: c.comment || '', groups: groups });
   }
 
@@ -827,6 +832,37 @@
     if (hw.indexOf('ip-') === 0 && ips.indexOf(hw.slice(3)) < 0) ips.push(hw.slice(3));
     return ips;
   }
+  // ------------------------------------------------------------------ the router and the box itself
+  // Neither is a child's device. A router that passes on the lookups of every device at home (its internet DNS set to the box) is the
+  // busiest "device" the box has seen, so it topped the list to pick from; added as a child, bedtime and "Turn internet off" reached every
+  // device at home. /api/network/gateway names the router and the box's own addresses on that network (FTL 6:
+  // {"gateway":[{"family":"inet","address":"192.168.1.1","local":["192.168.1.249"]}]}); box.json and this page's address add the box's.
+  function ipKey(s) { var b = parseIp(String(s || '')); return b ? b.join('.') : ''; }
+  function homeAddrs(gw) {
+    var router = {}, box = {};
+    ((gw && Array.isArray(gw.gateway)) ? gw.gateway : []).forEach(function (g) {
+      if (!g || typeof g !== 'object') return;
+      if (ipKey(g.address)) router[ipKey(g.address)] = true;
+      (Array.isArray(g.local) ? g.local : []).forEach(function (a) { if (ipKey(a)) box[ipKey(a)] = true; });
+    });
+    ['127.0.0.1', '::1', boxInfo && boxInfo.ip, location.hostname].forEach(function (a) {
+      var k = ipKey(a); if (k && !router[k]) box[k] = true;
+    });
+    return { router: router, box: box };
+  }
+  // 'router' | 'box' | '' for a list of addresses.
+  function homeKind(ips) {
+    var keys = (ips || []).map(ipKey).filter(Boolean), home = M.home;
+    if (keys.some(function (k) { return home.router[k]; })) return 'router';
+    if (keys.some(function (k) { return home.box[k]; })) return 'box';
+    return '';
+  }
+  // The addresses behind a client row or a typed address: an IP is itself, a MAC is what the network table has for it.
+  function addrsOf(addr, dev) {
+    if (ipKey(addr)) return [addr];
+    var d = dev || M.devices.filter(function (x) { return (x.hwaddr || '').toLowerCase() === String(addr || '').toLowerCase(); })[0];
+    return d ? deviceIps(d) : [];
+  }
   function neededGroupIds(byName, paused) {   // the pb-* groups a child's row must have (not Default)
     var ids = [];
     [G.kids, G.guard, G.offline].concat(paused ? [G.paused] : []).forEach(function (n) { if (byName[n]) ids.push(byName[n].id); });
@@ -865,7 +901,9 @@
         .then(function (j) { return j && j.domains && typeof j.domains === 'object' ? j.domains : null; }).catch(function () { return null; }),
       loadBoxInfo(),
       // The rules the box learned (My box shows them; the services list says how many). Not there on an older box: none.
-      call('GET', '/api/domains').catch(function () { return { domains: [] }; })
+      call('GET', '/api/domains').catch(function () { return { domains: [] }; }),
+      // The router's address and the box's own (see homeAddrs). Not known: nothing is held back, as before.
+      call('GET', '/api/network/gateway').catch(function () { return {}; })
     ]).then(function (r) {
       catalog = r[4]; domainMap = r[5] || domainMap;
       var byName = {};
@@ -892,7 +930,7 @@
       }).filter(function (s) { return s.group; });
       M = {
         groups: byName, services: services, kids: kids, clients: r[1].clients || [],
-        devices: r[2].devices || [], myIp: r[3].remote_addr || '', byIp: devicesByIp,
+        devices: r[2].devices || [], myIp: r[3].remote_addr || '', byIp: devicesByIp, home: homeAddrs(r[8]),
         offline: !!byName[G.offline].enabled, state: parseState(byName[G.state].comment),
         learned: PBCore.learnedRules(r[7].domains),
         // What the box counted for the savings card: its own ledger, a disabled group only the box writes (null until it has one).
@@ -951,7 +989,6 @@
         if (okMsg) toast(typeof okMsg === 'function' ? okMsg() : okMsg);
       })
       .catch(function (e) { if (e && e.status !== 401) toast(t('failed', { e: e.message || String(e) }), true); })
-      .then(flushDns)
       .then(function () { busy = false; document.body.classList.remove('is-busy'); return load().catch(function () {}); });
   }
   function timerActive() { return !!(M && M.state.timer); }
@@ -1125,9 +1162,13 @@
       var addr = deviceAddr(d).toLowerCase();
       if (!addr || taken[addr]) return false;
       if ((d.ips || []).some(function (i) { return taken[i.ip]; })) return false;
+      if (homeKind(deviceIps(d))) return false;                     // the router or the box itself: never a child's device
       return d.lastQuery && now - d.lastQuery < 30 * 86400;
     }).sort(function (a, b) { return b.lastQuery - a.lastQuery; }).slice(0, 25);
-    if (!devices.length) { list.appendChild(el('li', { class: 'picker-empty', text: t('noPicker') })); return 0; }
+    if (!devices.length) {
+      list.appendChild(el('li', { class: 'picker-empty', text: t(routerRelays() ? 'routerRelays' : 'noPicker') }));
+      return 0;
+    }
     devices.forEach(function (d) {
       var addr = deviceAddr(d);
       var ips = (d.ips || []).map(function (i) { return i.ip; });
@@ -1158,6 +1199,8 @@
     var addr = typed ? normalizeAddr(typed) : pickedDevice;
     if (typed && !addr) { $('addErr').textContent = t('badAddr'); $('manualAddr').focus(); return; }
     if (!addr) { $('addErr').textContent = t('pickOrType'); return; }
+    var home = homeKind(addrsOf(addr));
+    if (home) { $('addErr').textContent = t(home === 'router' ? 'routerAddrErr' : 'boxAddrErr'); if (typed) $('manualAddr').focus(); return; }
     if (typed && addr.indexOf(':') >= 0 && !MAC_RE.test(addr)) {       // an IPv6 address typed by hand
       confirmBox(t('ipv6Warn'), t('add')).then(function (yes) { if (yes) submitDevice(addr); });
       return;
@@ -1233,21 +1276,29 @@
 
   // ---- the setup list: shown until it is dismissed or every step is done
   function routerPointsHere() {
-    // A device other than the parent's own phone (and other than the box itself) has asked the box something: the router sends devices here.
+    // A device other than the parent's own phone, the box itself and the router has asked the box something: the router sends devices here.
     var now = serverNowSec();
     return M.devices.some(function (d) {
       if (!d.lastQuery || now - d.lastQuery > 7 * 86400) return false;
-      var ips = (d.ips || []).map(function (i) { return i.ip; });
+      var ips = deviceIps(d);
       if (M.myIp && ips.indexOf(M.myIp) >= 0) return false;
-      return !ips.some(function (ip) { return ip === '127.0.0.1' || ip === '::1' || ip === location.hostname; });
+      return !homeKind(ips);
     });
   }
+  // Only the router asks (no device of its own has, this week): it passes on the lookups of every device, which then all look like one.
+  function routerRelays() {
+    var now = serverNowSec();
+    return !routerPointsHere() && M.devices.some(function (d) {
+      return d.lastQuery && now - d.lastQuery <= 7 * 86400 && homeKind(deviceIps(d)) === 'router';
+    });
+  }
+  function kidHome(k) { return homeKind(addrsOf(k.row.client, k.dev)); }
   var setupSig = '', setupSaving = false, setupWasShown = false;
   function renderSetup() {
     var card = $('setup'), s = M.state;
     var items = [
       { id: 'pw', done: true, title: t('setupPw') },
-      { id: 'router', done: routerPointsHere(), title: t('setupRouter'), how: t('setupRouterHow'), btn: t('setupRouterBtn'), act: 'setupHelp' },
+      { id: 'router', done: routerPointsHere(), title: t('setupRouter'), how: t(routerRelays() ? 'routerRelays' : 'setupRouterHow'), btn: t('setupRouterBtn'), act: 'setupHelp' },
       { id: 'child', done: M.kids.length > 0, title: t('setupChild'), how: t('setupChildHow'), btn: t('addDevice'), act: 'openAdd' }
     ];
     var doneCount = items.filter(function (i) { return i.done; }).length;
@@ -1262,7 +1313,7 @@
     card.hidden = hide;
     if (hide) { setupSig = ''; setupWasShown = false; return; }
     setupWasShown = true;
-    var sig = lang + '|' + items.map(function (i) { return i.id + (i.done ? '1' : '0'); }).join('');
+    var sig = lang + '|' + items.map(function (i) { return i.id + (i.done ? '1' : '0') + (i.how || ''); }).join('|');
     if (sig === setupSig) return;                     // the list is only rebuilt when it changed, so a button being pressed is not replaced
     setupSig = sig;
     $('setupProgress').textContent = t('setupProgress', { n: doneCount, t: items.length });
@@ -1296,7 +1347,7 @@
     renderDevices();
     renderBedtime(false);
     var tm = M.state.timer;
-    banner(schedulerSilent() ? t('schedulerDown') : '');
+    banner(schedulerSilent() ? t('schedulerDown') : M.kids.some(function (k) { return kidHome(k) === 'router'; }) ? t('routerKidBanner') : '');
     renderHelp();
     Array.prototype.forEach.call(document.querySelectorAll('.mode'), function (b) {
       var m = b.getAttribute('data-mode');
@@ -1691,7 +1742,8 @@
           el('span', { class: 'device-meta', text: meta }),
           el('span', { class: 'device-meta', text: fmtAgo(k.dev && k.dev.lastQuery) }),
           k.shadow.length ? el('span', { class: 'device-warn', role: 'alert',
-            text: t('shadowed', { r: k.shadow.map(function (x) { return x.client; }).join(', ') }) }) : null
+            text: t('shadowed', { r: k.shadow.map(function (x) { return x.client; }).join(', ') }) }) : null,
+          kidHome(k) ? el('span', { class: 'device-warn', role: 'alert', text: t(kidHome(k) === 'router' ? 'routerKid' : 'boxKid') }) : null
         ]),
         el('span', { class: 'device-actions' }, [
           el('button', { type: 'button', class: 'btn', 'data-act': 'pause', 'data-client': k.row.client },

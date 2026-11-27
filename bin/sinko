@@ -200,6 +200,13 @@ def list_address(sid: str, base: str) -> str:
     return "file://" + os.path.join(os.path.abspath(base), sid + ".txt")
 
 
+def rule_switches(groups: dict) -> tuple:
+    """The switches that decide what a child's device can reach right now, by group name: internet off (pb-offline) and
+    every app's block (pb-svc-*). The scheduler compares them from pass to pass to see a change somebody else made."""
+    return tuple(sorted((name, bool(g.get("enabled"))) for name, g in groups.items()
+                        if name == G_OFFLINE or name.startswith(SVC_PREFIX)))
+
+
 def kid_groups(group_ids: dict, catalog: dict) -> list:
     """Every group a kid device must belong to (except pb-paused)."""
     names = [G_KIDS, G_GUARD, G_OFFLINE] + [svc_group(s["id"]) for s in catalog["services"]]
@@ -884,6 +891,61 @@ def ftl_set_config(key: str, value: str) -> None:
                    check=True, capture_output=True, text=True, timeout=30)
 
 
+FTL_PID_FILE = "/run/pihole-FTL.pid"     # FTL writes its process id here (in FTL 6.x it is no longer a setting)
+FTL_COMM = "pihole-FTL"                  # its name in /proc/<pid>/comm; the helpers it forks carry the same name
+
+
+def ftl_pid(pid_file: str = FTL_PID_FILE, proc: str = "/proc"):
+    """The process id of Pi-hole's FTL, or None. The pid file is believed only when /proc says that process is FTL (a file
+    left from before a restart can name any process by now); without it, /proc is searched for an FTL whose parent is not
+    FTL (FTL forks a helper for every TCP connection, and those carry its name too)."""
+    def status(pid):
+        try:
+            with open(os.path.join(proc, str(pid), "comm")) as fh:
+                if fh.read().strip() != FTL_COMM:
+                    return None
+            with open(os.path.join(proc, str(pid), "status")) as fh:
+                for line in fh:
+                    if line.startswith("PPid:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+    try:
+        with open(pid_file) as fh:
+            pid = int(fh.read().strip())
+        if pid > 1 and status(pid) is not None:
+            return pid
+    except (OSError, ValueError):
+        pass
+    try:
+        found = {int(n): status(n) for n in os.listdir(proc) if n.isdigit()}
+    except OSError:
+        return None
+    ftl = {pid: parent for pid, parent in found.items() if parent is not None}
+    main = sorted(pid for pid, parent in ftl.items() if parent not in ftl)
+    return main[0] if main else None
+
+
+def clear_dns_cache(pid_of=ftl_pid, send=os.kill) -> bool:
+    """Empty FTL's DNS cache while it keeps answering: SIGHUP, which is what `pihole reloaddns` sends. FTL then also reads its
+    lists and groups again (docs.pi-hole.net/ftldns/signals). False when FTL was not found or could not be signalled.
+
+    Never POST /api/action/restartdns for this: that ends FTL and starts it again (restart_ftl in FTL's source), and until it
+    is back no device at home gets an answer to anything. Measured on a real Pi-hole 6.7: over 3 seconds without a single
+    answer on a fast computer; longer on a small board with full block lists. Up to 3.3.1 every rule change did that, so the
+    whole home's internet dropped for a moment at bedtime, at the end of a break, after every Allow or Block, and whenever the
+    box learned a new address."""
+    pid = pid_of()
+    if pid is None:
+        return False
+    try:
+        send(pid, signal.SIGHUP)
+    except OSError:
+        return False
+    return True
+
+
 def parse_cli_array(text: str) -> list:
     """Parse `pihole-FTL --config <array>` output: [ a b, c d ] (unquoted)."""
     text = text.strip()
@@ -998,6 +1060,7 @@ class Api:
         self.base = (base or discover_base_url()).rstrip("/")
         self._password = password
         self.sid = None
+        self.cache_flusher = clear_dns_cache     # tests replace it: no test may ever signal a real process
         self._ctx = ssl.create_default_context()
         # Local self-signed certificate: we only ever talk to 127.0.0.1.
         self._ctx.check_hostname = False
@@ -1116,14 +1179,15 @@ class Api:
         self.request("DELETE", "/api/groups/" + self.q(name))
 
     def flush_dns(self):
-        """Clear the box's DNS cache so a changed rule applies at once.
+        """Clear the box's DNS cache so a changed rule applies at once, without ever stopping DNS (clear_dns_cache).
 
-        Pi-hole keeps answers it learned before a block and keeps serving them (even stale ones), so an app that was
-        just blocked can keep working for a while. A restart of the resolver is quick and empties that cache. Best
-        effort: a failure here must never stop a rule change that already happened.
+        FTL decides a block before it looks in its cache, so a blocked name is blocked at once anyway; what the cache can
+        still hold is an answer reached through another name (a CNAME into a blocked app). Best effort: a failure here must
+        never stop a rule change that already happened.
         """
         try:
-            self.request("POST", "/api/action/restartdns")
+            if not self.cache_flusher():
+                log.debug("Pi-hole's FTL was not found: its DNS cache was not cleared")
         except Exception as e:                        # noqa: BLE001
             log.warning("could not clear the DNS cache: %s", e)
 
@@ -2428,6 +2492,7 @@ class Controller:
         self.base = base or lists_base()
         self.clock_trusted = clock_trusted         # a callable; None = always believe the clock
         self._pending_kids = []
+        self._switches = None                      # rule_switches() as this scheduler last saw or left them
 
     # ----- setup -----
     def setup(self, run_gravity=True, legacy=True) -> None:
@@ -2691,6 +2756,8 @@ class Controller:
         self.api.put_group(G_STATE, json.dumps(state, separators=(",", ":")), False)
 
     def apply(self, blocked: dict, offline: bool, groups: dict) -> None:
+        """Switch the groups to these rules. `groups` is kept in step with what was written, so that the pass knows the switches
+        it leaves behind (rule_switches) and does not take its own change for somebody else's at the next pass."""
         changed = False
         for s in self.catalog["services"]:
             name = svc_group(s["id"])
@@ -2698,10 +2765,12 @@ class Controller:
             g = groups.get(name)
             if g is not None and bool(g["enabled"]) != want:
                 self.api.put_group(name, g.get("comment") or "", want)
+                g["enabled"] = want
                 changed = True
         g = groups[G_OFFLINE]
         if bool(g["enabled"]) != offline:
             self.api.put_group(G_OFFLINE, g.get("comment") or "", offline)
+            g["enabled"] = offline
             changed = True
         if changed:
             self.api.flush_dns()                      # timers and bedtime must take effect at once too
@@ -2713,6 +2782,12 @@ class Controller:
         now = now or dt.datetime.now()
         epoch = now.timestamp()
         state, blocked, offline, groups = self.read_state()
+        switches = rule_switches(groups)
+        if self._switches is not None and switches != self._switches:
+            # The page (or the app, or Pi-hole's own pages) switched an app or the internet since the last pass. The page
+            # cannot clear the box's DNS cache without stopping DNS for the whole home, so the scheduler does it for it.
+            self.api.flush_dns()
+        self._switches = switches
         actions = []
         changed = False
         window = in_schedule(state["schedule"], now)
@@ -2758,6 +2833,7 @@ class Controller:
                 fresh["timer"] = state["timer"]
             fresh["scheduleActive"] = state["scheduleActive"]
             self.write_state(fresh)
+        self._switches = rule_switches(groups)     # this pass's own changes were flushed by apply: not again next pass
         for a in actions:
             log.info(a)
         return actions
@@ -2783,8 +2859,39 @@ def apply_pihole_settings(conf: dict, hostname=None, ip=None, remove_hostname=Fa
             new = merged_hosts(new, ip, hostname)
     if new != hosts:
         ftl_set_config("dns.hosts", json.dumps(new))
+    raise_rate_limit()
     if disable_web:
         ftl_set_config("webserver.serve_all", "false")
+
+
+RATE_LIMIT_PIHOLE_COUNT = 1000           # Pi-hole's own default: 1000 lookups ...
+RATE_LIMIT_PIHOLE_INTERVAL = 60          # ... in 60 seconds from one address ...
+RATE_LIMIT_COUNT = 10000                 # ... and Sinko's: ten times that, in the same minute (docs quote both: test_docs.py)
+
+
+def raise_rate_limit() -> bool:
+    """Raise Pi-hole's per-address limit while it is still Pi-hole's default. True when it was raised.
+
+    Past the limit, FTL refuses every lookup from that address until the minute is over, and longer while it keeps asking.
+    Two homes meet it: a router that passes on the lookups of every device (then all of them come from the router's address,
+    and the whole home loses the internet for the rest of the minute), and a child's device whose blocked app asks again
+    and again (then that device loses everything, not only the app). 10000 a minute is far above what a family's devices ask
+    together and still stops a device that has gone wild. A limit the owner set (any other values) is left alone. Changing
+    it does not restart FTL (the setting has no restart flag). Best effort: a Pi-hole that cannot say keeps what it has."""
+    try:
+        current = (ftl_config("dns.rateLimit.count"), ftl_config("dns.rateLimit.interval"))
+    except (OSError, subprocess.SubprocessError) as err:
+        log.info("Pi-hole's rate limit could not be read (%s): left as it is", short_text(err, 80))
+        return False
+    if current != (str(RATE_LIMIT_PIHOLE_COUNT), str(RATE_LIMIT_PIHOLE_INTERVAL)):
+        return False
+    try:
+        ftl_set_config("dns.rateLimit.count", str(RATE_LIMIT_COUNT))
+    except (OSError, subprocess.SubprocessError) as err:
+        log.warning("could not raise Pi-hole's rate limit (%s)", short_text(err, 80))
+        return False
+    log.info("raised Pi-hole's rate limit from %s to %s lookups a minute from one address", current[0], RATE_LIMIT_COUNT)
+    return True
 
 
 def write_config_value(key: str, value: str, path=None) -> None:

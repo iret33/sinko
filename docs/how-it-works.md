@@ -18,10 +18,15 @@ Child's device ──DNS──► │  blocked if the device is in an enabled pb
 - Every service has its own Pi-hole group `pb-svc-<id>` that owns one block
   list. Lists are **always enabled** (Pi-hole leaves disabled lists out when it
   rebuilds), and a service is blocked by **enabling its group**. Changes apply
-  immediately, and after every change the box's DNS cache is cleared (a quick resolver restart,
-  `POST /api/action/restartdns`): Pi-hole keeps answers it learned before a block and would otherwise keep serving them,
-  so a freshly blocked app could keep working for a while. A device's own cache and apps that are already open can
-  still take a few minutes.
+  immediately: Pi-hole reads its groups again after every change and decides a block before it looks in its cache. The
+  scheduler also clears the box's DNS cache after every change (its own, and within a pass of one the page made) with
+  `SIGHUP`, as `pihole reloaddns` does, so no answer reached through another name outlives a block. It never restarts
+  Pi-hole for that (`POST /api/action/restartdns`, which Sinko did before 3.3.2): a restart stops DNS for every device
+  at home until Pi-hole is back. A device's own cache and apps that are already open can still take a few minutes.
+- Pi-hole refuses every lookup from an address that asks more than 1000 times a minute, for the rest of that minute.
+  Sinko raises that limit to 10000 when it is still Pi-hole's default (`dns.rateLimit`, at every install and update):
+  a router that asks for every device at home, or a child's device that keeps retrying a blocked app, would otherwise
+  lose everything at once.
 - Child devices are clients that belong to `pb-kids`, `pb-guard` (blocks
   outside DNS-over-HTTPS resolvers), `pb-offline` and every `pb-svc-*` group.
   Pausing a device adds it to `pb-paused`.
