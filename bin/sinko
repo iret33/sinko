@@ -2486,13 +2486,15 @@ class ClockGuard:
 
 
 class Controller:
-    def __init__(self, api: Api, catalog: dict, base: str | None = None, clock_trusted=None):
+    def __init__(self, api: Api, catalog: dict, base: str | None = None, clock_trusted=None, switches=None):
         self.api = api
         self.catalog = catalog
         self.base = base or lists_base()
         self.clock_trusted = clock_trusted         # a callable; None = always believe the clock
         self._pending_kids = []
-        self._switches = None                      # rule_switches() as this scheduler last saw or left them
+        # rule_switches() as the last pass saw or left them (None: not looked yet). The scheduler makes a Controller for every
+        # pass and hands this on from one to the next (Scheduler.switches).
+        self.switches = switches
 
     # ----- setup -----
     def setup(self, run_gravity=True, legacy=True) -> None:
@@ -2783,11 +2785,11 @@ class Controller:
         epoch = now.timestamp()
         state, blocked, offline, groups = self.read_state()
         switches = rule_switches(groups)
-        if self._switches is not None and switches != self._switches:
+        if self.switches is not None and switches != self.switches:
             # The page (or the app, or Pi-hole's own pages) switched an app or the internet since the last pass. The page
             # cannot clear the box's DNS cache without stopping DNS for the whole home, so the scheduler does it for it.
             self.api.flush_dns()
-        self._switches = switches
+        self.switches = switches
         actions = []
         changed = False
         window = in_schedule(state["schedule"], now)
@@ -2833,7 +2835,7 @@ class Controller:
                 fresh["timer"] = state["timer"]
             fresh["scheduleActive"] = state["scheduleActive"]
             self.write_state(fresh)
-        self._switches = rule_switches(groups)     # this pass's own changes were flushed by apply: not again next pass
+        self.switches = rule_switches(groups)      # this pass's own changes were flushed by apply: not again next pass
         for a in actions:
             log.info(a)
         return actions
@@ -5382,6 +5384,7 @@ class Scheduler:
         self.mono = monotonic
         self.api = None
         self.catalog = None
+        self.switches = None               # Controller.switches, carried from one pass to the next
         self.backoff = 5
         self.ticks = 0
         self._next_repair = 0.0
@@ -5415,7 +5418,11 @@ class Scheduler:
                 self.api.login()
             if self.catalog is None:
                 self.catalog = self._load_catalog()
-            Controller(self.api, self.catalog, clock_trusted=self.clock.trusted).tick()
+            ctl = Controller(self.api, self.catalog, clock_trusted=self.clock.trusted, switches=self.switches)
+            try:
+                ctl.tick()
+            finally:
+                self.switches = ctl.switches           # so the next pass sees a switch the page changed in between
             ok = True
         except Exception as err:
             self._failed(err)
