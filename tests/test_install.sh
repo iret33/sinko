@@ -191,6 +191,11 @@ grep -q '^Unattended-Upgrade::Automatic-Reboot "false";$' "$ua" || fail "automat
 grep -q '^APT::Periodic::Unattended-Upgrade "1";$' "$ua" || fail "periodic upgrades are not switched on"
 grep -q '^SINKO_MDNS=1$' "$ROOT/etc/sinko/config" || fail "SINKO_MDNS is not saved"
 grep -q '^SINKO_OS_UPDATES=1$' "$ROOT/etc/sinko/config" || fail "SINKO_OS_UPDATES is not saved"
+echo "    the agent for reaching the box from away is installed, switched on and started (it opens nothing outside until a phone is paired)"
+cmp -s "$REPO/systemd/sinko-remote.service" "$ROOT/etc/systemd/system/sinko-remote.service" || fail "sinko-remote.service was not installed as it is"
+[[ -e "$WORK/units/sinko-remote.service.enabled" && -e "$WORK/units/sinko-remote.service.active" ]] || fail "sinko-remote.service was not enabled and started"
+grep -q '^SINKO_REMOTE=1$' "$ROOT/etc/sinko/config" || fail "SINKO_REMOTE is not saved"
+grep -q '^SINKO_RELAY=' "$ROOT/etc/sinko/config" && fail "the default relay was saved (only one somebody chose is)"
 [[ "$(grep -c 'apt-get install .*avahi-daemon' "$WORK/calls.log")" == 1 ]] || fail "avahi-daemon installed more than once"
 echo "    a box without any time service gets one (it has no battery-backed clock)"
 grep -q 'apt-get install .*systemd-timesyncd' "$WORK/calls.log" || fail "no time service was installed on a box that had none"
@@ -545,6 +550,18 @@ rm -f "$svc"
 grep -q 'apt-get install' "$WORK/calls.log" && fail "installed a package although the switch is off (or forgot it)"
 grep -q '^SINKO_MDNS=0$' "$ROOT/etc/sinko/config" || fail "SINKO_MDNS=0 was not remembered"
 grep -q '^SINKO_OS_UPDATES=0$' "$ROOT/etc/sinko/config" || fail "SINKO_OS_UPDATES=0 was not remembered"
+echo "    SINKO_REMOTE=0 takes the agent out and is remembered; its folder (the key, the phones) stays; SINKO_RELAY is checked and kept"
+mkdir -p "$ROOT/etc/sinko/remote" && echo key >"$ROOT/etc/sinko/remote/box.key"
+SINKO_REMOTE=0 bash "$REPO/install.sh" >"$WORK/r0.out" 2>&1 || { cat "$WORK/r0.out"; fail "run with SINKO_REMOTE=0 failed"; }
+[[ ! -e "$ROOT/etc/systemd/system/sinko-remote.service" && ! -e "$WORK/units/sinko-remote.service.enabled" && ! -e "$WORK/units/sinko-remote.service.active" ]] \
+  || fail "the agent's unit stayed although SINKO_REMOTE=0"
+grep -q '^SINKO_REMOTE=0$' "$ROOT/etc/sinko/config" || fail "SINKO_REMOTE=0 was not remembered"
+[[ -f "$ROOT/etc/sinko/remote/box.key" ]] || fail "switching the agent off deleted its folder (pairing again would be needed)"
+if SINKO_RELAY=https://relay.example bash "$REPO/install.sh" >"$WORK/r1.out" 2>&1; then fail "an https:// relay was accepted"; fi
+grep -q "SINKO_RELAY .* must be a wss:// address" "$WORK/r1.out" || fail "no message for a bad SINKO_RELAY"
+SINKO_REMOTE=1 SINKO_RELAY=wss://relay.example bash "$REPO/install.sh" >"$WORK/r2.out" 2>&1 || { cat "$WORK/r2.out"; fail "run with SINKO_REMOTE=1 failed"; }
+[[ -e "$WORK/units/sinko-remote.service.enabled" ]] || fail "SINKO_REMOTE=1 did not switch the agent on again"
+grep -q '^SINKO_RELAY=wss://relay.example$' "$ROOT/etc/sinko/config" || fail "a chosen relay was not kept"
 [[ ! -e "$ua" ]] || fail "settings written although the switch is off"
 if SINKO_MDNS=maybe bash "$REPO/install.sh" >"$WORK/e4.out" 2>&1; then fail "SINKO_MDNS=maybe accepted"; fi
 grep -q "SINKO_MDNS must be 1 or 0" "$WORK/e4.out" || fail "no message for a bad SINKO_MDNS"
@@ -668,6 +685,7 @@ grep -q 'systemctl --no-block try-reload-or-restart avahi-daemon.service' "$WORK
 [[ ! -e "$ROOT/opt/sinko" && ! -e "$ROOT/var/www/html/pb" && ! -e "$ROOT/etc/sinko" ]] || fail "files left behind"
 [[ ! -e "$ROOT/var/lib/sinko" ]] || fail "the runtime data folder (install-id, update results, first-start flag) was left behind"
 [[ ! -e "$ROOT/etc/systemd/system/sinko-firstboot.service" && ! -e "$ROOT/etc/systemd/system/sinko.service" && ! -e "$ROOT/etc/systemd/system/sinko-lists.timer" ]] || fail "a unit file was left behind"
+[[ ! -e "$ROOT/etc/systemd/system/sinko-remote.service" && ! -e "$WORK/units/sinko-remote.service.enabled" ]] || fail "the agent for reaching the box from away was left behind"
 [[ ! -e "$WORK/units/sinko-firstboot.service.enabled" && ! -e "$WORK/units/sinko.service.enabled" ]] || fail "a unit was left enabled"
 grep -q 'systemctl disable --now sinko.service sinko-lists.timer sinko-firstboot.service' "$WORK/calls.log" || fail "the first-start unit was not disabled"
 [[ ! -e "$ROOT/usr/local/bin/pihole-bahrain" && ! -L "$ROOT/usr/local/bin/pihole-bahrain" ]] || fail "the old-command shortcut was left behind"

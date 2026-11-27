@@ -19,6 +19,7 @@ Orange Pi Zero 3.
 | Counter service | `telemetry/` (Cloudflare Worker + D1) | Cloudflare | anonymous "boxes online" count, sent only after the parent's answer (the terms screen offers it switched on) |
 | Project site | `site/` → GitHub Pages | browser | landing page with live counters |
 | Host suggestions | `tools/suggest-hosts.py`, `.github/workflows/host-suggestions.yml` | maintainer / CI | a small AI model trained from `lists/` suggests hosts the lists miss, for a person to check ([`host-model.md`](host-model.md)) |
+| Reach from away (agent) | `bin/sinko` (`sinko remote`), `systemd/sinko-remote.service` | root, sandboxed (`ProtectSystem=strict`, two capabilities) | pairs the parent's phones at home and, while one is paired, keeps a WebSocket to Sinko's relay; requests from away are end-to-end encrypted (Noise IK) and handed to Pi-hole on 127.0.0.1 (see *Reaching the box from away*) |
 | Host model and learner | `model/host-model.json` → `/opt/sinko/model/`, `Learner` in `bin/sinko` | root (inside the scheduler) | runs while `learn.on` (the terms screen offers it switched on): blocks a new name of a blocked app when the model and the app's own behaviour agree (see *Learning new addresses*) |
 
 Pi-hole objects created by Sinko keep the **internal prefix `pb-`** (groups `pb-kids`, `pb-svc-<id>`, …; list
@@ -42,7 +43,13 @@ rules).
 
 `SINKO_HOSTNAME`, `SINKO_LISTS_BASE`, `SINKO_REPO` (git URL), `SINKO_REPO_SLUG` (`owner/name`), `SINKO_REF`
 (`latest` by default), `SINKO_IP`, `SINKO_TELEMETRY` (`1` / `0` / absent = not decided at install time),
-`SINKO_TELEMETRY_URL` (empty = counter not configured), `SINKO_MDNS`, `SINKO_OS_UPDATES`.
+`SINKO_TELEMETRY_URL` (empty = counter not configured), `SINKO_MDNS`, `SINKO_OS_UPDATES`, `SINKO_REMOTE` (`0` = no agent for
+reaching the box from away), `SINKO_RELAY` (the relay, `wss://` only; absent = the program's own, `wss://relay.sayedho.me`).
+
+`/etc/sinko/remote/` (root only, 0700; files 0600; made by the agent on first use and by systemd's `ConfigurationDirectory=`):
+`box.key` (the box's X25519 private key, 32 bytes), `route.secret` (32 random bytes; the relay route is
+`hex(sha256(secret))[0:32]`), `phones.json` (`[{"key": <base64>, "name", "added", "lastUsed"}]`, at most 10). Removed by `seal`,
+kept by updates and by `SINKO_REMOTE=0`, removed with `/etc/sinko` by `uninstall.sh`.
 
 ### `/var/lib/sinko/` (root only, never reachable from the page)
 
@@ -537,6 +544,45 @@ scanners, NAS tools), which then probe it, and a second record to keep right.
   * `GET /badge/online.json`, `/badge/total.json`, `/badge/downloads.json`: shields.io endpoint JSON
     (`{"schemaVersion":1,"label":"…","message":"1.2k","color":"0F766E"}`).
 
+## Reaching the box from away
+
+The design and the protocol are the Sinko app's (`REMOTE-ACCESS.md` and `proposals/sinko-remote-access.md` in its repository); its
+`src/remote/noise.ts` is the reference, and `tests/fixtures/remote-noise-vector.json` (a copy of its `test/remote/noise-vector.json`)
+is checked byte for byte by `tests/test_remote.py`. The relay's code is in the app's repository too (`relay/server.mts`).
+
+* **Agent:** `sinko remote`, run by `sinko-remote.service` (installed and started by the installer unless `SINKO_REMOTE=0`;
+  `seal` requires it enabled). `/pb/box.json` says `"remote": {"v": 1, "port": 8790}` while the unit runs, else `null`; the app
+  offers *Reach from away* only then. `api` does not change for it (it is box.json, not pb-state).
+* **Pairing (home):** HTTP on port 8790, bound to the home network's interface (`SO_BINDTODEVICE` on Pi-hole's `dns.interface`, else
+  the default route's), answering private, link-local and loopback addresses only. `POST /remote/v1/pair` (`sid` header,
+  `{"v":1,"phoneKey":<base64 32>,"name":<≤40>}` → `{"v":1,"boxKey","route"}`), `POST /remote/v1/unpair` (`{"v":1,"phoneKey"}` or
+  `{"v":1,"id"}`), `GET /remote/v1/phones` (no keys). The session is checked with `GET /api/auth` on 127.0.0.1. At most 5 pairing
+  tries a minute and 10 phones (an 11th is 409 `too_many_phones`); a body over 4 KiB is 413. No CORS: only the app asks here.
+* **From away:** while a phone is paired, one WebSocket to `<relay>/v1/box`, hello `{"route","secret"}`, reconnect 5 s doubling to
+  5 min with jitter, a link quiet for 75 s is dropped (the relay pings every 30 s). Each binary frame `[16-byte id][0x01|Noise
+  message 1]` → `Noise_IK_25519_ChaChaPoly_SHA256`, prologue `sinko-remote/1`, one handshake per request. Not readable → clear
+  `[0x02]{"e":"damaged"}`; an unknown phone → `{"v":1,"e":"unknown"}` inside message 2; `|ts - now| > 300` or message 1's ephemeral
+  key seen in the last 600 s → `{"v":1,"e":"stale","now"}` inside. More than 4 at once → clear `busy`. Passed to Pi-hole: `/api/` and
+  `/pb/` paths (no dot segments, no escaped dots, slashes or backslashes), GET POST PUT PATCH DELETE, the headers `sid`,
+  `content-type`, `accept`; back: status, `date`, `content-type`, `content-disposition` and the body (never `Set-Cookie`). An answer
+  whose frame would pass 8 MiB (the relay's limit) is a 502 inside. `POST /remote/v1/unpair` from away removes the phone that sent it
+  (from the handshake, never a key in the body), with the parent's session, and its answer goes out before the link closes.
+* **Pi-hole must want a password from 127.0.0.1.** Every relayed request reaches Pi-hole from the box itself. The agent asks
+  `GET /api/auth` without a session (cached a minute): when Pi-hole says `valid` (no password, or `webserver.api.localAPIauth` false
+  on Pi-hole 6.0–6.2) nothing is passed on (503 `remote_unsafe` inside) and no phone can pair. FTL's sign-in rate limit counts per
+  address, so wrong passwords from away (only paired phones can send any) slow down every sign-in from away.
+* **The crypto** is in `bin/sinko` with the standard library only (no new dependency): X25519 (RFC 7748, the ladder swaps by
+  arithmetic), ChaCha20-Poly1305 (RFC 8439; ChaCha20 runs 4096 blocks at once in big-integer lanes: about 12 MB/s on a laptop, a
+  few MB/s on the board) and HKDF/HMAC from `hmac`/`hashlib`. Python's integers are not constant time; the board's timing through the
+  relay's network noise is the accepted exposure (a libcrypto binding would close it).
+* **pb-remote (the page's copy):** the page may only talk to Pi-hole (FTL sends `connect-src 'self'`), so the agent keeps the list
+  in the disabled group `pb-remote`, which no client joins: `{"v":1,"phones":[{"id","name","added","lastUsed"}],"remove":[]}`, `id` =
+  the first 16 hex digits of sha256 of the base64 key. It signs in with the command-line password like the scheduler. The page
+  asks for a removal by adding an id to `remove` (re-reading the group first); the agent looks every 30 s while a phone is paired
+  (hourly otherwise), removes those phones, and writes the group only when it differs from what it knows (`lastUsed` may lag a day):
+  every group write makes Pi-hole reload its lists. The phones in the group are never read back as phones. Nothing after `sinko
+  remove` (the `removed` flag); `remove` deletes it with the other pb- groups.
+
 ## Parent page contract
 
 * Same-origin Pi-hole API only (`/api/...`); logic stays dependency-free vanilla JS, English + Arabic (RTL), no
@@ -621,7 +667,8 @@ component (after a rollback, or a phone that still holds the old page) wipes a f
 accepted, and it is why every key must be known to both sides in the release that introduces it.
 
 **`/pb/box.json`** (written by the box program as root, mode 644, atomically; read by the page and the app without signing in):
-`{"v":1,"api":1,"version":"3.2.0","boxId":"<32 hex>","hostname":"sinko","ip":"192.168.1.50","tz":"Asia/Bahrain","utcOffset":"+03:00","counter":true,"mdns":true,"at":1790000000}`.
+`{"v":1,"api":1,"version":"3.2.0","boxId":"<32 hex>","hostname":"sinko","ip":"192.168.1.50","tz":"Asia/Bahrain","utcOffset":"+03:00","counter":true,"mdns":true,"remote":{"v":1,"port":8790},"at":1790000000}`
+(`remote` since 3.4: the agent for reaching the box from away runs, else `null`; see *Reaching the box from away*).
 `api`, `boxId` and `hostname` are additions of 3.2, so `v` stays 1, and a reader treats each as absent when it is missing or
 malformed (`parseBoxInfo` gives 0 or ''). `api` is the app's contract number (*Shared state*). `boxId` is the box's own random
 number (`/var/lib/sinko/box-id`), so the app knows the box again after its address changed. `hostname` is the system's host

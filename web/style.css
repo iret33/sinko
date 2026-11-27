@@ -687,6 +687,8 @@ body.is-busy .app button{cursor:progress}
 @media (max-width:420px){.box-addr-row{grid-template-columns:minmax(0,1fr)}.box-addr-row .box-copy,.box-addr-row .box-allow{grid-column:1;grid-row:auto;justify-self:start;margin-top:6px}}
 .box-addr-value{display:block;direction:ltr;unicode-bidi:isolate;text-align:start;font-weight:700;font-size:var(--fs-m);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 [dir="rtl"] .box-addr-value{text-align:right}
+.box-remote-name{unicode-bidi:plaintext}            /* a phone's own name can be Arabic: not forced left to right like an address */
+.box-remote-wait{display:flex;align-items:center;margin:0}
 
 .box-switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;cursor:pointer;min-height:48px}
 .box-switch-text{display:grid;gap:3px;font-weight:600;min-width:0}

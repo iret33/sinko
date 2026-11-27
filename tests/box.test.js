@@ -171,14 +171,14 @@ test('box.json: only the documented shape is believed, field by field', () => {
   const good = { v: 1, api: 1, version: '3.4.0', boxId: '0123456789abcdef0123456789abcdef', hostname: 'sinko', ip: '192.168.1.50', tz: 'Asia/Bahrain',
     utcOffset: '+03:00', counter: true, mdns: true, at: 1790000000 };
   assert.deepEqual(B.parseBoxInfo(good), { api: 1, version: '3.4.0', boxId: '0123456789abcdef0123456789abcdef', hostname: 'sinko', ip: '192.168.1.50',
-    tz: 'Asia/Bahrain', utcOffset: '+03:00', counter: true, mdns: true, at: 1790000000 });
+    tz: 'Asia/Bahrain', utcOffset: '+03:00', counter: true, mdns: true, remotePort: 0, at: 1790000000 });
   for (const none of [null, undefined, 'x', 7, [], {}, { v: 2, ip: '192.168.1.50', at: 1790000000 }, { v: '1' }]) assert.equal(B.parseBoxInfo(none), null, JSON.stringify(none));
   // null fields are legal (the box can have no route, no zone name): they cost only what they were for
   assert.deepEqual(B.parseBoxInfo({ v: 1, api: 1, version: '3.4.0', boxId: null, hostname: null, ip: null, tz: null, utcOffset: '+00:00', counter: false,
-    mdns: false, at: 5 }), { api: 1, version: '3.4.0', boxId: '', hostname: '', ip: '', tz: '', utcOffset: '+00:00', counter: false, mdns: false, at: 5 });
+    mdns: false, at: 5 }), { api: 1, version: '3.4.0', boxId: '', hostname: '', ip: '', tz: '', utcOffset: '+00:00', counter: false, mdns: false, remotePort: 0, at: 5 });
   // a box older than 3.2 writes none of the new fields: they are absent, everything else is as before
   assert.deepEqual(B.parseBoxInfo({ v: 1, version: '3.1.0', ip: '192.168.1.50', tz: 'Asia/Bahrain', utcOffset: '+03:00', counter: true, mdns: true, at: 5 }),
-    { api: 0, version: '3.1.0', boxId: '', hostname: '', ip: '192.168.1.50', tz: 'Asia/Bahrain', utcOffset: '+03:00', counter: true, mdns: true, at: 5 });
+    { api: 0, version: '3.1.0', boxId: '', hostname: '', ip: '192.168.1.50', tz: 'Asia/Bahrain', utcOffset: '+03:00', counter: true, mdns: true, remotePort: 0, at: 5 });
   assert.equal(B.parseBoxInfo(Object.assign({}, good, { ip: 'sinko.local' })).ip, '', 'a name is never the number for the router');
   assert.equal(B.parseBoxInfo(Object.assign({}, good, { ip: '0.0.0.0' })).ip, '');
   assert.equal(B.parseBoxInfo(Object.assign({}, good, { tz: '../../etc/passwd' })).tz, '');
@@ -419,4 +419,34 @@ test('a page reloads for the box\'s version only when it is stamped, differs, an
   assert.equal(B.staleTarget('', '3.1.0', ''), '', 'an unstamped page (development, a copy) has nothing to compare');
   assert.equal(B.staleTarget('@VERSION@', '3.1.0', ''), '');
   for (const v of ['', null, undefined, '<html>404</html>', 'v3.1.0', '3.1']) assert.equal(B.staleTarget('3.0.0', v, ''), '', 'an unreadable version file says nothing: ' + String(v));
+});
+
+test('box.json remote: the agent for reaching the box from away runs (the card is shown only then)', () => {
+  const good = { v: 1, api: 1, version: '3.4.0', ip: '192.168.1.50', counter: false, mdns: true, at: 5 };
+  assert.equal(B.parseBoxInfo(Object.assign({}, good, { remote: { v: 1, port: 8790 } })).remotePort, 8790);
+  for (const remote of [null, undefined, true, 8790, [], {}, { v: 2, port: 8790 }, { v: 1 }, { v: 1, port: '8790' }, { v: 1, port: 0 },
+    { v: 1, port: 65536 }, { v: 1, port: 8790.5 }, { v: '1', port: 8790 }]) {
+    assert.equal(B.parseBoxInfo(Object.assign({}, good, { remote })).remotePort, 0, JSON.stringify(remote));
+  }
+});
+
+test('pb-remote: the phones the agent lists, only that shape, never more than it said; a removal is asked for in the same group', () => {
+  assert.deepEqual(B.parseRemotePhones('{"v":1,"phones":[{"id":"0123456789abcdef","name":"A","added":5,"lastUsed":0}],"remove":[]}'),
+    [{ id: '0123456789abcdef', name: 'A', added: 5, lastUsed: 0 }], 'the group comment as text');
+  for (const bad of ['', 'not json', '[]', '{"v":1}']) assert.equal(B.parseRemotePhones(bad), null, bad);
+  const c = '{"v":1,"phones":[{"id":"0123456789abcdef","name":"A","added":5,"lastUsed":0}],"remove":["fedcba9876543210","bad",7]}';
+  assert.deepEqual(JSON.parse(B.remoteRemoveComment(c, '0123456789abcdef')), { v: 1, phones: [{ id: '0123456789abcdef', name: 'A', added: 5, lastUsed: 0 }],
+    remove: ['fedcba9876543210', '0123456789abcdef'] });
+  assert.deepEqual(JSON.parse(B.remoteRemoveComment(B.remoteRemoveComment(c, 'fedcba9876543210'), 'fedcba9876543210')).remove, ['fedcba9876543210'], 'once');
+  assert.deepEqual(JSON.parse(B.remoteRemoveComment('garbage', '0123456789abcdef')), { v: 1, phones: [], remove: ['0123456789abcdef'] });
+  assert.deepEqual(B.parseRemotePhones({ v: 1, phones: [] }), []);
+  assert.deepEqual(B.parseRemotePhones({ v: 1, phones: [
+    { id: '0123456789abcdef', name: 'iPhone', added: 1795790000, lastUsed: 0 },
+    { id: 'fedcba9876543210', name: 7, added: -1, lastUsed: 1.5 },
+    { id: 'not-an-id', name: 'x', added: 1, lastUsed: 1 }, null, 'x',
+    { id: '0123456789abcdee', name: 'n'.repeat(80), added: 5, lastUsed: 6, key: 'secret' }] }), [
+    { id: '0123456789abcdef', name: 'iPhone', added: 1795790000, lastUsed: 0 },
+    { id: 'fedcba9876543210', name: '', added: 0, lastUsed: 0 },
+    { id: '0123456789abcdee', name: 'n'.repeat(40), added: 5, lastUsed: 6 }]);
+  for (const bad of [null, {}, [], { v: 2, phones: [] }, { v: 1 }, { v: 1, phones: {} }, 'x']) assert.equal(B.parseRemotePhones(bad), null, JSON.stringify(bad));
 });

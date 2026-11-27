@@ -16,7 +16,8 @@ address**. The project never receives them. The details are in [The sites your f
 
 Sinko sends nothing about your family to the project. The only message it sends to a server that the project runs is
 optional, and **nothing is sent before you answer**: an anonymous counter that lets the project show how many Sinko boxes
-are in use. It is one of the two choices on the [terms of use](terms.md) that the page shows the first time you sign in,
+are in use. (If you pair a phone to [reach the box from away](#away), the box also keeps a connection to the project's relay,
+which passes your phone's messages to the box sealed so that the relay cannot read them.) It is one of the two choices on the [terms of use](terms.md) that the page shows the first time you sign in,
 where it starts switched on; switch it off there, or at any time later in *My box*, if you do not want it.
 
 *Commands that start with `sudo sinko` are for people who built their own box and can log in to it. A ready-made box
@@ -79,7 +80,8 @@ the Sinko app can find the box and know which box it is. Neither leaves your hom
 * **The box announces itself** (Bonjour, the way printers do): its name, that it is a Sinko box, its Sinko version and
   where its page is. On your own box, `SINKO_MDNS=0` when you install switches this off, together with the `.local` name.
 * **A small information file** (`/pb/box.json`) gives the box's Sinko version, its address on your network, its time zone,
-  its name (the one that ends in `.local`) and a random number the box made for itself, so that the app knows it is the
+  its name (the one that ends in `.local`), whether it can be reached from away (and on which port a phone pairs with it at
+  home; nothing about the phones) and a random number the box made for itself, so that the app knows it is the
   same box after the router gave it a new address. That number is not the counter's code and is never sent anywhere; a
   ready-made box makes its own when it is first started. On a box you set up yourself, the name is the one you gave the
   computer: if it says something about your family (your surname, say), every device at home can read it here, as it
@@ -182,6 +184,35 @@ down, or it is an old version that does not know the request), the box keeps the
 again about every 6 hours until the counter confirms. The 180 days above is the backstop. A box that never sent
 a message (you said no first) has nothing to delete.
 
+<a id="away"></a>
+
+### Reaching the box from away
+
+The Sinko app can control the box when your phone is not at home (mobile data, work, a hotel). This is **off until you
+pair a phone**: at home, signed in, in the app's *My box*. Until then the box opens no connection for it, and nothing
+leaves your home network.
+
+**At home.** Pairing gives the box your phone's public key (a number that cannot open anything by itself) and the name of
+the phone (for example "iPhone"), and gives the phone the box's public key. The box keeps the phones in a file only its
+administrator account can read (`/etc/sinko/remote/`): the key, the name, when it was paired and when it
+was last used (noted no more often than once an hour). *My box*, *Reach from away* lists them, and *Remove* takes a phone off. At most ten phones.
+
+**Away.** While a phone is paired, the box keeps one connection open to the project's relay (`relay.sayedho.me`). Every
+message between your phone and the box is encrypted end to end (the Noise protocol, the keys exchanged at home): the relay
+passes it on and cannot read it or change it, and the box accepts only what a paired phone sealed in the last few minutes,
+and each message only once. The box still asks for your parent password's session for everything, as at home.
+
+* **What the relay sees:** the internet address of your home and of your phone, a random routing number the box made for
+  itself (not its other number, not its key), when a message passes and how big it is.
+* **What it does not see:** anything inside: not the password or the session, not the children, their devices or your rules,
+  not what the box answers.
+* **What it keeps:** counts only (how many messages and bytes passed each hour, how many boxes were connected). No
+  addresses, no routing numbers, nothing that passed through. It sets no cookies and has no accounts.
+
+When the last phone is removed (in the app or on the page), the box closes the connection. On your own box,
+`SINKO_REMOTE=0` when you install leaves this out altogether. When a ready-made box is prepared for sale its key, routing
+number and paired phones are removed, so that every box makes its own.
+
 ### What happens when Sinko updates
 
 **Looking for a new version.** About two minutes after the box starts, then about once a day, and whenever you tap
@@ -245,8 +276,8 @@ Sinko is a layer on top of Pi-hole and of the operating system, and these do som
 
 ### If this statement changes
 
-It changes together with the software, in the open, in this repository's history. If the counter ever needs to send
-something new, this statement changes first, with the release that does it.
+It changes together with the software, in the open, in this repository's history. If the counter or the relay ever needs
+to see something new, this statement changes first, with the release that does it.
 
 <a id="arabic"></a>
 
@@ -264,7 +295,8 @@ something new, this statement changes first, with the release that does it.
 لا يرسل سينكو إلى المشروع شيئًا عن عائلتك. والرسالة الوحيدة التي يرسلها إلى خادم يشغّله المشروع اختيارية، و**لا يُرسَل
 شيء قبل أن تجيب**: عدّاد مجهول يساعد المشروع على معرفة عدد صناديق سينكو قيد الاستخدام. وهو أحد الخيارين في
 [شروط الاستخدام](terms.md) التي تعرضها الصفحة في أول مرة تسجّل فيها الدخول، ويبدأ هناك مشغّلًا؛ أوقفه هناك، أو في أي وقت
-بعد ذلك من «صندوقي»، إن كنت لا تريده.
+بعد ذلك من «صندوقي»، إن كنت لا تريده. (وإن ربطتَ هاتفًا [للوصول إلى الصندوق من خارج البيت](#away-ar)، يُبقي الصندوق أيضًا
+اتصالًا مفتوحًا بمرحّل المشروع، الذي ينقل رسائل هاتفك إلى الصندوق مختومةً بحيث لا يستطيع المرحّل قراءتها.)
 
 *الأوامر التي تبدأ بـ `sudo sinko` لمن بنى صندوقه بنفسه ويستطيع الدخول إليه. أما الصندوق الجاهز فلا يُدخَل إليه، ولا
 يحتاج شيء في هذا البيان إلى ذلك: كل ما يحتاجه الوالدان موجود في صفحة الوالدين («صندوقي»).*
@@ -324,7 +356,8 @@ something new, this statement changes first, with the release that does it.
 * **يُعلن الصندوق عن نفسه** (عبر Bonjour، كما تفعل الطابعات): اسمه، وأنه صندوق سينكو، وإصدار سينكو عليه، ومكان صفحته. وعلى
   صندوقك الذي بنيته بنفسك، يوقف `SINKO_MDNS=0` عند التثبيت هذا الإعلانَ والاسمَ الذي ينتهي بـ `.local` معًا.
 * **ملف معلومات صغير** (`/pb/box.json`) يذكر إصدار سينكو على الصندوق، وعنوانه على شبكتك، ومنطقته الزمنية، واسمه (الذي
-  ينتهي بـ `.local`)، ورقمًا عشوائيًا صنعه الصندوق لنفسه، حتى يعرف التطبيق أنه الصندوق نفسه بعد أن يعطيه الراوتر عنوانًا
+  ينتهي بـ `.local`)، وهل يمكن الوصول إليه من خارج البيت (وعلى أي منفذ يُربط به الهاتف في البيت، دون أي شيء عن الهواتف)،
+  ورقمًا عشوائيًا صنعه الصندوق لنفسه، حتى يعرف التطبيق أنه الصندوق نفسه بعد أن يعطيه الراوتر عنوانًا
   جديدًا. وهذا الرقم ليس رمز العدّاد، ولا يُرسَل إلى أي مكان، ويصنع الصندوق الجاهز رقمه الخاص عند أول تشغيل له. وعلى الصندوق
   الذي أعددته بنفسك، يكون الاسم هو الذي أعطيته للجهاز: فإن دلّ على عائلتك (كاسم العائلة مثلًا) استطاع كل جهاز في البيت أن
   يقرأه هنا، كما كان يستطيع من قبل عبر الاسم الذي ينتهي بـ `.local`.
@@ -417,6 +450,34 @@ something new, this statement changes first, with the release that does it.
 الصندوق الرمز، ولا يرسل شيئًا آخر، ويعيد الطلب كل 6 ساعات تقريبًا حتى يؤكد العدّاد. والـ180 يومًا المذكورة أعلاه هي
 شبكة الأمان. أما الصندوق الذي لم يرسل أي رسالة قط (قلتَ «لا» من البداية) فلا شيء عنده ليُحذف.
 
+<a id="away-ar"></a>
+
+### الوصول إلى الصندوق من خارج البيت
+
+يستطيع تطبيق سينكو أن يتحكم بالصندوق وهاتفك خارج البيت (على بيانات الجوال، أو في العمل، أو في فندق). وهذه الميزة **متوقفة
+إلى أن تربط هاتفًا**: في البيت، وأنت مسجّل الدخول، من «صندوقي» في التطبيق. وحتى ذلك الحين لا يفتح الصندوق لها أي اتصال،
+ولا يخرج شيء من شبكة بيتك.
+
+**في البيت.** يعطي الربطُ الصندوقَ المفتاحَ العام لهاتفك (رقمًا لا يفتح شيئًا وحده) واسمَ الهاتف (مثل «iPhone»)، ويعطي
+الهاتفَ المفتاحَ العام للصندوق. ويحفظ الصندوق الهواتف في ملف لا يقرؤه إلا حساب المدير عليه (`/etc/sinko/remote/`): المفتاح،
+والاسم، ووقت الربط، ووقت آخر استخدام (لا يُكتب أكثر من مرة كل ساعة). وتعرضها «صندوقي» ثم «الوصول من خارج البيت»، وفيها
+«إزالة» لفصل أي هاتف. عشرة هواتف على الأكثر.
+
+**خارج البيت.** ما دام هاتف مربوطًا، يُبقي الصندوق اتصالًا واحدًا مفتوحًا بمرحّل المشروع (`relay.sayedho.me`). وكل رسالة بين
+هاتفك والصندوق مشفّرة من طرف إلى طرف (بروتوكول Noise، بالمفاتيح التي تبادلاها في البيت): ينقلها المرحّل ولا يستطيع قراءتها ولا
+تغييرها، ولا يقبل الصندوق إلا ما ختمه هاتف مربوط في الدقائق الأخيرة، وكل رسالة مرة واحدة فقط. ويظل الصندوق يطلب جلسة كلمة مرور
+الوالدين لكل شيء، كما في البيت.
+
+* **ما يراه المرحّل:** عنوان الإنترنت لبيتك ولهاتفك، ورقم توجيه عشوائيًا صنعه الصندوق لنفسه (ليس رقمه الآخر ولا مفتاحه)،
+  ومتى تمرّ رسالة وما حجمها.
+* **ما لا يراه:** أي شيء في داخلها: لا كلمة المرور ولا الجلسة، ولا الأطفال ولا أجهزتهم ولا قواعدك، ولا ما يجيب به الصندوق.
+* **ما يحتفظ به:** أعدادًا فقط (كم رسالة وكم بايت مرّت في كل ساعة، وكم صندوقًا كان متصلًا). لا عناوين، ولا أرقام توجيه، ولا
+  شيئًا مما مرّ. ولا يضع ملفات تعريف الارتباط (cookies)، وليس فيه حسابات.
+
+وعندما يُزال آخر هاتف (من التطبيق أو من الصفحة) يغلق الصندوق الاتصال. وعلى صندوقك الذي بنيته بنفسك، يترك `SINKO_REMOTE=0`
+عند التثبيت هذه الميزة كلها. وعند تجهيز صندوق جاهز للبيع يُزال مفتاحه ورقم توجيهه والهواتف المربوطة به، ليصنع كل صندوق
+مفاتيحه الخاصة.
+
 ### ماذا يحدث عند التحديث
 
 **البحث عن إصدار جديد.** بعد دقيقتين تقريبًا من تشغيل الصندوق، ثم مرة كل يوم تقريبًا، وكلما ضغطت «افحص مجددًا»، يسأل
@@ -477,7 +538,7 @@ doctor`: فيجري الصندوق الجاهز ذلك الطلب الصغير �
 
 ### إن تغيّر هذا البيان
 
-يتغير مع البرنامج، علنًا، في تاريخ هذا المستودع. وإن احتاج العدّاد يومًا إلى إرسال شيء جديد، فإن هذا البيان يتغير
-أولًا، مع الإصدار الذي يفعل ذلك.
+يتغير مع البرنامج، علنًا، في تاريخ هذا المستودع. وإن احتاج العدّاد يومًا إلى إرسال شيء جديد، أو احتاج المرحّل إلى رؤية شيء
+جديد، فإن هذا البيان يتغير أولًا، مع الإصدار الذي يفعل ذلك.
 
 </div>

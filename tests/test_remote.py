@@ -1,0 +1,866 @@
+"""Reaching the box from away (`sinko remote`): the cryptography against the RFCs and against the app's own fixed-key vector
+(fixtures/remote-noise-vector.json, a copy of the Sinko app's test/remote/noise-vector.json: the two sides must agree byte for
+byte), the agent's refusals (damaged, unknown phone, stale or played twice), what it passes to Pi-hole and what it brings back
+(paths, methods, headers, size), pairing at home (the session check, the session-free Pi-hole guard, the limits), and the
+relay connection over a WebSocket (hello, ping, frames, closing when the last phone goes)."""
+import base64
+import hashlib
+import http.client
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import mock_pihole  # noqa: E402
+
+loader = importlib.machinery.SourceFileLoader("sinko_cli_remote", os.path.join(ROOT, "bin", "sinko"))
+spec = importlib.util.spec_from_loader("sinko_cli_remote", loader)
+pb = importlib.util.module_from_spec(spec)
+loader.exec_module(pb)
+
+with open(os.path.join(HERE, "fixtures", "remote-noise-vector.json")) as fh:
+    VECTOR = json.load(fh)
+h = bytes.fromhex
+
+
+# ---------------------------------------------------------------- the phone's side, as the app's src/remote/noise.ts does it
+
+class Phone:
+    def __init__(self, secret=None):
+        self.secret = secret or os.urandom(32)
+        self.public = pb.x25519_public(self.secret)
+        self.key_b64 = base64.b64encode(self.public).decode()
+
+    def initiate(self, box_public, payload, ephemeral=None):
+        """(message 1, finish(message 2) -> answer) like the app's initiate()."""
+        s = pb._NoiseState()
+        s.mix_hash(pb.REMOTE_PROLOGUE)
+        s.mix_hash(box_public)
+        e = ephemeral or os.urandom(32)
+        e_pub = pb.x25519_public(e)
+        s.mix_hash(e_pub)
+        s.mix_key(pb.x25519(e, box_public))
+        enc_static = s.encrypt_and_hash(self.public)
+        s.mix_key(pb.x25519(self.secret, box_public))
+        enc_payload = s.encrypt_and_hash(payload)
+
+        def finish(reply):
+            re_key = reply[:32]
+            s.mix_hash(re_key)
+            s.mix_key(pb.x25519(e, re_key))
+            s.mix_key(pb.x25519(self.secret, re_key))
+            return s.decrypt_and_hash(reply[32:])
+        return e_pub + enc_static + enc_payload, finish
+
+    def request(self, box_public, m="GET", p="/api/auth", headers=None, body=None, ts=None, ephemeral=None):
+        req = {"v": 1, "ts": ts, "m": m, "p": p, "h": headers or {}}
+        if body is not None:
+            req["b"] = base64.b64encode(body).decode()
+        return self.initiate(box_public, json.dumps(req).encode(), ephemeral)
+
+
+def chacha_block_reference(key, nonce, counter):
+    """RFC 8439 section 2.3, one block at a time, the plain way: what the lane-parallel version must equal."""
+    M = 0xFFFFFFFF
+    s = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574] + list(struct.unpack("<8I", key)) + [counter] + list(struct.unpack("<3I", nonce))
+    x = list(s)
+    rot = lambda v, n: ((v << n) | (v >> (32 - n))) & M        # noqa: E731
+
+    def q(a, b, c, d):
+        x[a] = (x[a] + x[b]) & M; x[d] = rot(x[d] ^ x[a], 16)  # noqa: E702
+        x[c] = (x[c] + x[d]) & M; x[b] = rot(x[b] ^ x[c], 12)  # noqa: E702
+        x[a] = (x[a] + x[b]) & M; x[d] = rot(x[d] ^ x[a], 8)   # noqa: E702
+        x[c] = (x[c] + x[d]) & M; x[b] = rot(x[b] ^ x[c], 7)   # noqa: E702
+    for _ in range(10):
+        q(0, 4, 8, 12); q(1, 5, 9, 13); q(2, 6, 10, 14); q(3, 7, 11, 15)     # noqa: E702
+        q(0, 5, 10, 15); q(1, 6, 11, 12); q(2, 7, 8, 13); q(3, 4, 9, 14)     # noqa: E702
+    return struct.pack("<16I", *[(a + b) & M for a, b in zip(x, s)])
+
+
+class Primitives(unittest.TestCase):
+    def test_x25519_matches_rfc_7748(self):
+        self.assertEqual(pb.x25519(h("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+                                   h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")).hex(),
+                         "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        alice = h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        bob = h("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        self.assertEqual(pb.x25519_public(alice).hex(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        self.assertEqual(pb.x25519(alice, pb.x25519_public(bob)).hex(),
+                         "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    def test_a_point_of_small_order_is_refused_as_the_app_refuses_it(self):
+        with self.assertRaises(ValueError):
+            pb.x25519(os.urandom(32), bytes(32))
+        with self.assertRaises(ValueError):
+            pb.x25519(os.urandom(32), (1).to_bytes(32, "little"))
+
+    def test_poly1305_and_the_aead_match_rfc_8439(self):
+        self.assertEqual(pb.poly1305(h("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"),
+                                     b"Cryptographic Forum Research Group").hex(), "a8061dc1305136c6c22b8baf0c0127a9")
+        pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+        key, nonce, ad = bytes(range(0x80, 0xA0)), h("070000004041424344454647"), h("50515253c0c1c2c3c4c5c6c7")
+        sealed = pb.aead_encrypt(key, nonce, ad, pt)
+        self.assertEqual(sealed[:16].hex(), "d31a8d34648e60db7b86afbc53ef7ec2")
+        self.assertEqual(sealed[-16:].hex(), "1ae10b594f09e26a7e902ecbd0600691")
+        self.assertEqual(pb.aead_decrypt(key, nonce, ad, sealed), pt)
+        for bad in (sealed[:-1] + bytes([sealed[-1] ^ 1]), bytes([sealed[0] ^ 1]) + sealed[1:], sealed[:10]):
+            with self.assertRaises(ValueError):
+                pb.aead_decrypt(key, nonce, ad, bad)
+        with self.assertRaises(ValueError):
+            pb.aead_decrypt(key, nonce, ad + b"x", sealed)
+
+    def test_the_lanes_give_the_same_key_stream_as_one_block_at_a_time_across_every_boundary(self):
+        key, nonce = os.urandom(32), os.urandom(12)
+        n = pb._CHACHA_LANES + 3                    # past the first batch of lanes, so the second starts at the right counter
+        data = os.urandom(64 * n - 21)
+        ref = b"".join(chacha_block_reference(key, nonce, 7 + i) for i in range(n))[:len(data)]
+        out = pb.chacha20_xor(key, nonce, 7, data)
+        self.assertEqual(bytes(a ^ b for a, b in zip(out, data)), ref)
+        self.assertEqual(pb.chacha20_xor(key, nonce, 7, b""), b"")
+        for size in (1, 63, 64, 65, 200):
+            self.assertEqual(pb.chacha20_xor(key, nonce, 1, bytes(size)), b"".join(chacha_block_reference(key, nonce, 1 + i) for i in range(4))[:size])
+
+    def test_a_large_answer_is_sealed_in_seconds_not_minutes(self):
+        # The board is about eight times slower than a laptop: the relay waits 25 s for an answer.
+        data = os.urandom(2 * 1024 * 1024)
+        t = time.monotonic()
+        sealed = pb.aead_encrypt(os.urandom(32), bytes(12), b"", data)
+        self.assertLess(time.monotonic() - t, 10, "about 0.3 s on a laptop; one byte at a time took minutes")
+        self.assertEqual(len(sealed), len(data) + 16)
+
+
+class NoiseVector(unittest.TestCase):
+    """The app made these bytes with fixed keys (src/remote/noise.ts); the box must read and write the same ones."""
+
+    def test_the_keys_of_the_vector(self):
+        self.assertEqual(VECTOR["protocol"].encode(), pb.REMOTE_PROTOCOL)
+        self.assertEqual(VECTOR["prologue"].encode(), pb.REMOTE_PROLOGUE)
+        self.assertEqual(pb.x25519_public(h(VECTOR["boxSecret"])).hex(), VECTOR["boxPublic"])
+        self.assertEqual(pb.x25519_public(h(VECTOR["phoneSecret"])).hex(), VECTOR["phonePublic"])
+
+    def test_the_box_reads_message_1_and_writes_message_2_byte_for_byte(self):
+        hs = pb.noise_respond(h(VECTOR["boxSecret"]), h(VECTOR["boxPublic"]), h(VECTOR["message1"]))
+        self.assertEqual(hs.payload.decode(), VECTOR["request"])
+        self.assertEqual(hs.phone_key.hex(), VECTOR["phonePublic"])
+        self.assertEqual(hs.ephemeral, pb.x25519_public(h(VECTOR["phoneEphemeralSecret"])))
+        self.assertEqual(hs.reply(VECTOR["answer"].encode(), h(VECTOR["boxEphemeralSecret"])).hex(), VECTOR["message2"])
+        with self.assertRaises(ValueError):
+            hs.reply(b"again")
+
+    def test_the_phone_side_of_these_tests_makes_the_vector_too(self):
+        phone = Phone(h(VECTOR["phoneSecret"]))
+        msg1, finish = phone.initiate(h(VECTOR["boxPublic"]), VECTOR["request"].encode(), h(VECTOR["phoneEphemeralSecret"]))
+        self.assertEqual(msg1.hex(), VECTOR["message1"])
+        self.assertEqual(finish(h(VECTOR["message2"])).decode(), VECTOR["answer"])
+
+    def test_a_changed_byte_anywhere_in_message_1_is_refused(self):
+        m = bytearray(h(VECTOR["message1"]))
+        for at in (40, 70, len(m) - 1):
+            bad = bytearray(m)
+            bad[at] ^= 0x01
+            with self.assertRaises(ValueError):
+                pb.noise_respond(h(VECTOR["boxSecret"]), h(VECTOR["boxPublic"]), bytes(bad))
+        with self.assertRaises(ValueError):
+            pb.noise_respond(os.urandom(32), h(VECTOR["boxPublic"]), bytes(m))     # made for another box
+        with self.assertRaises(ValueError):
+            pb.noise_respond(h(VECTOR["boxSecret"]), h(VECTOR["boxPublic"]), bytes(m[:95]))
+
+    def test_the_route_is_a_hash_of_the_secret(self):
+        secret = os.urandom(32)
+        self.assertEqual(pb.remote_route(secret), hashlib.sha256(secret).hexdigest()[:32])
+
+
+class Paths(unittest.TestCase):
+    def test_only_the_api_and_the_pages_files_and_nothing_that_climbs_out(self):
+        for ok in ("/api/auth", "/api/groups/pb-state", "/api/network/devices?max_devices=200&max_addresses=50", "/pb/box.json",
+                   "/api/domains/deny/regex/%5E.%2A%24", "/api/stats/summary"):
+            self.assertTrue(pb.remote_path_ok(ok), ok)
+        for bad in ("/admin/", "/", "/api", "api/auth", "/api/../admin", "/pb/./x", "/api/%2e%2e/admin", "/api/%2E%2E/x",
+                    "/api/a%2fb", "/api/a\\b", "/api/a b", "/api/a\nb", "/api/a#b", "//api/x", "/API/x", "/remote/v1/unpair",
+                    "/api/%00", "/api/" + "a" * 2050, None, 5):
+            self.assertFalse(pb.remote_path_ok(bad), bad)
+
+
+# ---------------------------------------------------------------- Pi-hole stand-ins
+
+class Recorder(http.server.ThreadingHTTPServer):
+    """A Pi-hole that records what reached it and answers what the test says."""
+    daemon_threads = True
+
+    def __init__(self):
+        self.seen = []
+        self.answer = (200, {"Content-Type": "application/json", "Set-Cookie": "sid=x; HttpOnly", "X-Pi-hole": "yes",
+                             "Content-Disposition": "attachment; filename=x.zip"}, b'{"ok":true}')
+        self.auth_valid = False
+        rec = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle_one(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                rec.seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                if self.path == "/api/auth" and "sid" not in self.headers:
+                    status, headers, data = 401, {"Content-Type": "application/json"}, b'{"session":{"valid":false}}'
+                    if rec.auth_valid:
+                        status, data = 200, b'{"session":{"valid":true}}'
+                else:
+                    status, headers, data = rec.answer
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_one
+
+        super().__init__(("127.0.0.1", 0), H)
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+
+class AgentCase(unittest.TestCase):
+    NOW = 1795790000.0
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.join(tmp.name, "remote")
+        self.httpd, self.pihole = mock_pihole.serve(web_dir=os.path.join(ROOT, "web"))
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.now = self.NOW
+        self.agent = pb.RemoteAgent(pb.RemoteStore(self.dir), base_url="http://127.0.0.1:%d" % self.httpd.server_port,
+                                    relay_url=None, clock=lambda: self.now, password=mock_pihole.PASSWORD)
+        state = tempfile.mkdtemp(dir=tmp.name)
+        patch = unittest.mock.patch.dict(os.environ, {"SINKO_STATE_DIR": state})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.state_dir = state
+        self.sid = self.login()
+
+    def login(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
+        conn.request("POST", "/api/auth", body=json.dumps({"password": mock_pihole.PASSWORD}), headers={"Content-Type": "application/json"})
+        j = json.loads(conn.getresponse().read())
+        conn.close()
+        return j["session"]["sid"]
+
+    def pair(self, phone=None, name="iPhone", sid=None):
+        phone = phone or Phone()
+        status, answer = self.agent.pair(self.sid if sid is None else sid, {"v": 1, "phoneKey": phone.key_b64, "name": name})
+        return phone, status, answer
+
+    def ask(self, phone, ts=None, **kw):
+        msg1, finish = phone.request(self.agent.box_public, ts=self.now if ts is None else ts, **kw)
+        frame = self.agent.handle_frame(pb.noise_frame(msg1))
+        self.assertEqual(frame[0], pb.FRAME_NOISE, frame)
+        return json.loads(finish(frame[1:])), msg1
+
+
+class Pairing(AgentCase):
+    def test_a_signed_in_parent_pairs_a_phone_and_gets_the_box_key_and_route(self):
+        phone, status, answer = self.pair()
+        self.assertEqual(status, 200)
+        self.assertEqual(answer, {"v": 1, "boxKey": base64.b64encode(self.agent.box_public).decode(), "route": self.agent.route})
+        self.assertRegex(answer["route"], r"^[0-9a-f]{32}\Z")
+        phones = self.agent.store.phones()
+        self.assertEqual([(p["key"], p["name"], p["added"], p["lastUsed"]) for p in phones], [(phone.key_b64, "iPhone", int(self.NOW), 0)])
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
+        for name in ("box.key", "route.secret", "phones.json"):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, name)).st_mode), 0o600, name)
+        with open(os.path.join(self.dir, "box.key"), "rb") as fh:
+            self.assertEqual(pb.x25519_public(fh.read()), self.agent.box_public)
+
+    def test_the_keys_survive_a_restart_and_the_same_phone_pairs_again_in_its_old_place(self):
+        phone, _, first = self.pair()
+        again = pb.RemoteAgent(pb.RemoteStore(self.dir), base_url=self.agent.base, relay_url=None, clock=lambda: self.now)
+        self.assertEqual((again.box_public, again.route), (self.agent.box_public, self.agent.route))
+        self.now += 50
+        _, status, second = self.pair(phone, name="iPad")
+        self.assertEqual((status, second), (200, first))
+        self.assertEqual([(p["name"], p["added"]) for p in self.agent.store.phones()], [("iPad", int(self.NOW) + 50)])
+
+    def test_no_session_or_a_wrong_one_is_refused_and_nothing_is_stored(self):
+        for sid in ("", "nope", None, 12, "a\r\nb"):
+            self.agent.pair_tries.clear()
+            _, status, answer = self.pair(sid=sid if sid is not None else "")
+            self.assertEqual(status, 401, sid)
+            self.assertEqual(answer["error"]["key"], "unauthorized")
+        self.assertEqual(self.agent.store.phones(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "phones.json")))
+
+    def test_a_pihole_without_a_password_lets_nobody_pair(self):
+        # With no password Pi-hole accepts any session id, and everything from away would reach it with none: the box must ask
+        # for a password before it can be reached from away at all.
+        self.pihole.pwhash = ""
+        _, status, _ = self.pair()
+        self.assertEqual(status, 401)
+        self.assertEqual(self.agent.store.phones(), [])
+
+    def test_at_most_five_tries_a_minute(self):
+        for _ in range(5):
+            self.assertEqual(self.pair(sid="wrong")[1], 401)
+        self.assertEqual(self.pair()[1], 429, "the sixth try in a minute is refused, even with a good session")
+        self.agent.pair_tries[0] -= 61
+        self.assertEqual(self.pair()[1], 200)
+
+    def test_at_most_ten_phones(self):
+        phones = []
+        for i in range(10):
+            self.agent.pair_tries.clear()
+            p, status, _ = self.pair(name="phone %d" % i)
+            self.assertEqual(status, 200)
+            phones.append(p)
+        self.agent.pair_tries.clear()
+        _, status, answer = self.pair()
+        self.assertEqual((status, answer["error"]["key"]), (409, "too_many_phones"))
+        self.agent.pair_tries.clear()
+        self.assertEqual(self.pair(phones[3])[1], 200, "a phone that is paired already can pair again")
+        self.assertEqual(len(self.agent.store.phones()), 10)
+
+    def test_a_bad_key_or_body_is_refused(self):
+        for body in (None, [], {"v": 2, "phoneKey": Phone().key_b64}, {"v": 1}, {"v": 1, "phoneKey": "not base64!"},
+                     {"v": 1, "phoneKey": base64.b64encode(os.urandom(31)).decode()},
+                     {"v": 1, "phoneKey": base64.b64encode(bytes(32)).decode()},            # a key of small order
+                     {"v": 1, "phoneKey": Phone().key_b64, "name": 5}):
+            self.agent.pair_tries.clear()
+            self.assertEqual(self.agent.pair(self.sid, body)[0], 400, body)
+        self.assertEqual(self.agent.store.phones(), [])
+
+    def test_the_name_is_cut_to_forty_characters_without_control_characters(self):
+        self.pair(name="  Sara's\x00 phone\n" + "x" * 60)
+        name = self.agent.store.phones()[0]["name"]
+        self.assertEqual(len(name), 40)
+        self.assertTrue(name.startswith("Sara's phone"))
+
+    def test_the_list_has_no_keys_and_a_phone_is_removed_by_its_id_or_its_key(self):
+        a, _, _ = self.pair(name="A")
+        self.agent.pair_tries.clear()
+        b, _, _ = self.pair(name="B")
+        status, answer = self.agent.phone_list(self.sid)
+        self.assertEqual(status, 200)
+        self.assertNotIn(a.key_b64, json.dumps(answer))
+        self.assertEqual([p["name"] for p in answer["phones"]], ["A", "B"])
+        self.assertEqual(sorted(answer["phones"][0]), ["added", "id", "lastUsed", "name"])
+        self.assertEqual(self.agent.phone_list("wrong")[0], 401)
+        self.assertEqual(self.agent.unpair("wrong", {"v": 1, "id": answer["phones"][0]["id"]})[0], 401)
+        self.assertEqual(self.agent.unpair(self.sid, {"v": 1, "id": answer["phones"][0]["id"]}), (200, {"v": 1}))
+        self.assertEqual([p["name"] for p in self.agent.store.phones()], ["B"])
+        self.assertEqual(self.agent.unpair(self.sid, {"v": 1, "phoneKey": b.key_b64}), (200, {"v": 1}))
+        self.assertEqual(self.agent.store.phones(), [])
+        self.assertEqual(self.agent.unpair(self.sid, {"v": 1, "phoneKey": b.key_b64}), (200, {"v": 1}), "already gone is fine")
+        self.assertEqual(self.agent.unpair(self.sid, {"v": 1})[0], 400)
+
+
+class FromAway(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.phone, status, _ = self.pair()
+        self.assertEqual(status, 200)
+
+    def test_a_paired_phone_reaches_pihole_with_its_session_and_gets_its_answer(self):
+        answer, _ = self.ask(self.phone, p="/api/groups", headers={"sid": self.sid, "accept": "application/json"})
+        self.assertEqual(answer["v"], 1)
+        self.assertEqual(answer["s"], 200)
+        self.assertIn("groups", json.loads(base64.b64decode(answer["b"])))
+        self.assertLessEqual(set(answer["h"]), {"date", "content-type", "content-disposition"})
+        self.assertIn("date", answer["h"])
+        answer, _ = self.ask(self.phone, p="/api/groups")
+        self.assertEqual(answer["s"], 401, "without the parent's session Pi-hole refuses, as at home")
+
+    def test_a_body_goes_through_and_the_box_knows_when_the_phone_was_last_used(self):
+        answer, _ = self.ask(self.phone, m="POST", p="/api/auth", headers={"content-type": "application/json"},
+                             body=json.dumps({"password": mock_pihole.PASSWORD}).encode())
+        self.assertEqual(answer["s"], 200)
+        self.assertTrue(json.loads(base64.b64decode(answer["b"]))["session"]["valid"])
+        self.assertEqual(self.agent.store.phones()[0]["lastUsed"], int(self.NOW))
+        with open(os.path.join(self.dir, "phones.json")) as fh:
+            self.assertEqual(json.load(fh)[0]["lastUsed"], int(self.NOW), "written to the card")
+        mtime = os.stat(os.path.join(self.dir, "phones.json")).st_mtime_ns
+        self.now += 3500
+        self.ask(self.phone)
+        self.assertEqual(os.stat(os.path.join(self.dir, "phones.json")).st_mtime_ns, mtime, "not written again within the hour")
+        self.now += 101
+        self.ask(self.phone)
+        self.assertEqual(self.agent.store.phones()[0]["lastUsed"], int(self.NOW) + 3601)
+
+    def test_an_unknown_phone_is_told_so_inside_message_2(self):
+        answer, _ = self.ask(Phone())
+        self.assertEqual(answer, {"v": 1, "e": "unknown"})
+
+    def test_a_request_off_the_clock_or_played_again_is_stale_and_says_the_box_time(self):
+        for ts in (self.NOW + 301, self.NOW - 301):
+            answer, _ = self.ask(self.phone, ts=ts)
+            self.assertEqual(answer, {"v": 1, "e": "stale", "now": int(self.NOW)})
+        answer, _ = self.ask(self.phone, ts=self.NOW + 299)
+        self.assertEqual(answer["s"], 401, "inside the window: on to Pi-hole (which wants a session)")
+        self.assertEqual(len(self.agent.seen), 1)
+        self.now += 601                         # an ephemeral key is forgotten after 600 s (its request is stale by then anyway)
+        self.ask(self.phone)
+        self.assertEqual(len(self.agent.seen), 1, "old ephemeral keys are forgotten")
+
+    def test_a_replay_is_refused_inside_message_2(self):
+        e = os.urandom(32)
+        msg1, finish = self.phone.request(self.agent.box_public, ts=self.now, ephemeral=e)
+        self.assertEqual(json.loads(finish(self.agent.handle_frame(pb.noise_frame(msg1))[1:]))["s"], 401)
+        _, finish_again = self.phone.request(self.agent.box_public, ts=self.now, ephemeral=e)       # same bytes, fresh state
+        self.assertEqual(json.loads(finish_again(self.agent.handle_frame(pb.noise_frame(msg1))[1:])),
+                         {"v": 1, "e": "stale", "now": int(self.NOW)})
+
+    def test_what_cannot_be_read_gets_a_clear_damaged(self):
+        msg1, _ = self.phone.request(self.agent.box_public, ts=self.now)
+        damaged = json.dumps({"e": "damaged"}, separators=(",", ":")).encode()
+        for frame in (b"", b"\x02" + msg1, b"\x03" + msg1, b"\x01" + msg1[:-1] + bytes([msg1[-1] ^ 1]), b"\x01" + os.urandom(40)):
+            self.assertEqual(self.agent.handle_frame(frame), b"\x02" + damaged)
+        msg1, _ = self.phone.initiate(self.agent.box_public, b"not json")
+        self.assertEqual(self.agent.handle_frame(pb.noise_frame(msg1)), b"\x02" + damaged)
+        msg1, _ = self.phone.initiate(self.agent.box_public, json.dumps({"v": 1, "ts": self.now, "m": "GET", "p": "/api/x", "h": {"sid": 5}}).encode())
+        self.assertEqual(self.agent.handle_frame(pb.noise_frame(msg1)), b"\x02" + damaged)
+
+    def test_only_the_api_and_the_pages_files_with_five_methods(self):
+        for m, p in (("GET", "/admin/"), ("GET", "/api/../admin/"), ("TRACE", "/api/auth"), ("OPTIONS", "/api/auth"),
+                     ("GET", "/remote/v1/phones"), ("GET", "/remote/v1/unpair"), ("CONNECT", "/api/auth")):
+            answer, _ = self.ask(self.phone, m=m, p=p, headers={"sid": self.sid})
+            self.assertEqual(answer["s"], 404, (m, p))
+            self.assertEqual(json.loads(base64.b64decode(answer["b"]))["error"]["key"], "not_found")
+        answer, _ = self.ask(self.phone, p="/pb/box.json")
+        self.assertEqual(answer["s"], 200)
+
+    def test_a_pihole_that_needs_no_password_gets_nothing_from_away(self):
+        self.pihole.pwhash = ""
+        self.agent._guard = (0.0, False)
+        answer, _ = self.ask(self.phone, p="/api/groups")
+        self.assertEqual(answer["s"], 503)
+        self.assertEqual(json.loads(base64.b64decode(answer["b"]))["error"]["key"], "remote_unsafe")
+
+    def test_unpairing_from_away_removes_the_phone_that_asked_and_needs_the_session(self):
+        self.agent.pair_tries.clear()
+        other, _, _ = self.pair(name="other")
+        body = json.dumps({"v": 1, "phoneKey": other.key_b64}).encode()
+        answer, _ = self.ask(self.phone, m="POST", p="/remote/v1/unpair", body=body)
+        self.assertEqual(answer["s"], 401)
+        self.assertEqual(len(self.agent.store.phones()), 2)
+        answer, _ = self.ask(self.phone, m="POST", p="/remote/v1/unpair", headers={"sid": self.sid}, body=body)
+        self.assertEqual(answer["s"], 200)
+        self.assertEqual([p["name"] for p in self.agent.store.phones()], ["other"], "the phone that asked, never the key in the body")
+        self.assertEqual(self.ask(self.phone)[0], {"v": 1, "e": "unknown"})
+
+    def test_more_than_four_at_once_get_a_clear_busy(self):
+        sent = []
+        for _ in range(pb.REMOTE_AT_ONCE):
+            self.agent.at_once.acquire()
+        self.addCleanup(lambda: [self.agent.at_once.release() for _ in range(pb.REMOTE_AT_ONCE)])
+        msg1, _ = self.phone.request(self.agent.box_public, ts=self.now)
+        self.agent._on_frame(b"I" * 16, pb.noise_frame(msg1), sent.append)
+        self.assertEqual(sent, [b"I" * 16 + b"\x02" + b'{"e":"busy"}'])
+
+
+class WhatReachesPihole(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.phone, _, _ = self.pair()
+        self.rec = Recorder()
+        self.addCleanup(self.rec.server_close)
+        self.addCleanup(self.rec.shutdown)
+        self.agent.base = "http://127.0.0.1:%d" % self.rec.server_port
+        self.agent._guard = (time.monotonic(), True)
+
+    def test_only_three_headers_go_in_and_three_come_back(self):
+        answer, _ = self.ask(self.phone, m="PUT", p="/api/groups/x", body=b'{"a":1}',
+                             headers={"sid": "S", "Content-Type": "application/json", "accept": "*/*", "cookie": "sid=steal",
+                                      "host": "evil.example", "x-forwarded-for": "1.2.3.4", "authorization": "Basic x",
+                                      "x-ftl-sid": "other"})
+        method, path, headers, body = self.rec.seen[-1]
+        self.assertEqual((method, path, body), ("PUT", "/api/groups/x", b'{"a":1}'))
+        self.assertEqual(headers["sid"], "S")
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["accept"], "*/*")
+        self.assertEqual(headers["host"], "127.0.0.1:%d" % self.rec.server_port)
+        for gone in ("cookie", "x-forwarded-for", "authorization", "x-ftl-sid"):
+            self.assertNotIn(gone, headers)
+        self.assertEqual(answer["h"].get("content-disposition"), "attachment; filename=x.zip")
+        self.assertEqual(sorted(answer["h"]), ["content-disposition", "content-type", "date"], "never Set-Cookie")
+
+    def test_an_answer_too_big_for_one_frame_is_a_502_and_one_that_fits_fits(self):
+        limit = (pb.REMOTE_MAX_FRAME - 4096) // 4 * 3
+        self.rec.answer = (200, {"Content-Type": "application/zip"}, os.urandom(limit + 1))
+        answer, _ = self.ask(self.phone, p="/api/teleporter")
+        self.assertEqual(answer["s"], 502)
+        self.rec.answer = (200, {"Content-Type": "application/zip"}, os.urandom(limit))
+        msg1, finish = self.phone.request(self.agent.box_public, p="/api/teleporter", ts=self.now)
+        frame = self.agent.handle_frame(pb.noise_frame(msg1))
+        self.assertLessEqual(len(frame), pb.REMOTE_MAX_FRAME, "the relay closes the box's connection for a bigger message")
+        self.assertEqual(len(base64.b64decode(json.loads(finish(frame[1:]))["b"])), limit)
+
+    def test_pihole_not_answering_is_a_502_inside(self):
+        self.agent.base = "http://127.0.0.1:1"
+        answer, _ = self.ask(self.phone)
+        self.assertEqual(answer["s"], 502)
+
+
+class PageCopy(AgentCase):
+    """The page may talk only to Pi-hole (Pi-hole's content security policy), so the agent keeps the list of phones in the disabled
+    group pb-remote, and the page asks for a removal by adding a phone's id to its `remove`."""
+
+    def group(self):
+        g = next((g for g in self.pihole.groups if g["name"] == "pb-remote"), None)
+        return g, (json.loads(g["comment"]) if g else None)
+
+    def set_comment(self, comment):
+        g, _ = self.group()
+        g["comment"] = comment
+
+    def test_nothing_until_a_phone_is_paired_then_the_list_without_keys(self):
+        self.assertFalse(self.agent.mirror_once())
+        self.assertIsNone(self.group()[0], "no group on a box that never paired a phone")
+        phone, _, _ = self.pair()
+        self.assertTrue(self.agent.mirror_once())
+        g, j = self.group()
+        self.assertFalse(g["enabled"])
+        self.assertEqual(j, {"v": 1, "phones": [{"id": pb.remote_phone_id(phone.key_b64), "name": "iPhone", "added": int(self.NOW),
+                                                  "lastUsed": 0}], "remove": []})
+        self.assertNotIn(phone.key_b64, g["comment"])
+        self.assertFalse(self.agent.mirror_once(), "nothing new: not written again (each write reloads Pi-hole's lists)")
+
+    def test_last_used_is_copied_at_most_a_day_late(self):
+        phone, _, _ = self.pair()
+        self.agent.mirror_once()
+        self.ask(phone)
+        self.assertTrue(self.agent.mirror_once(), "first use: written")
+        self.now += 4000
+        self.ask(phone)
+        self.assertFalse(self.agent.mirror_once(), "an hour later: the page's 'x hours ago' may lag")
+        self.now += 86400
+        self.ask(phone)
+        self.assertTrue(self.agent.mirror_once())
+        self.assertEqual(self.group()[1]["phones"][0]["lastUsed"], int(self.now))
+
+    def test_the_page_removes_a_phone_by_its_id(self):
+        a, _, _ = self.pair(name="A")
+        self.agent.pair_tries.clear()
+        b, _, _ = self.pair(name="B")
+        self.agent.mirror_once()
+        _, j = self.group()
+        j["remove"] = [pb.remote_phone_id(a.key_b64), "0123456789abcdef", "not an id", 5]
+        self.set_comment(json.dumps(j))
+        self.assertTrue(self.agent.mirror_once())
+        self.assertEqual([p["name"] for p in self.agent.store.phones()], ["B"])
+        self.assertEqual([p["name"] for p in self.group()[1]["phones"]], ["B"])
+        self.assertEqual(self.group()[1]["remove"], [])
+        self.assertEqual(self.ask(a)[0], {"v": 1, "e": "unknown"})
+
+    def test_phones_written_into_the_group_are_never_believed(self):
+        phone, _, _ = self.pair()
+        self.agent.mirror_once()
+        stranger = Phone()
+        _, j = self.group()
+        j["phones"].append({"id": pb.remote_phone_id(stranger.key_b64), "name": "x", "added": 1, "lastUsed": 1, "key": stranger.key_b64})
+        self.set_comment(json.dumps(j))
+        self.assertTrue(self.agent.mirror_once(), "put right")
+        self.assertEqual(len(self.group()[1]["phones"]), 1)
+        self.assertEqual(self.ask(stranger)[0], {"v": 1, "e": "unknown"})
+
+    def test_a_restored_backup_or_a_hand_edit_is_put_right(self):
+        self.pair()
+        self.agent.mirror_once()
+        for comment in ("", "not json", '{"v":2}', '{"v":1,"phones":[{"id":"x"}]}', json.dumps({"v": 1, "phones": [], "remove": []})):
+            self.set_comment(comment)
+            self.assertTrue(self.agent.mirror_once(), comment)
+            self.assertEqual(len(self.group()[1]["phones"]), 1)
+        self.group()[0]["enabled"] = True
+        self.assertTrue(self.agent.mirror_once())
+        self.assertFalse(self.group()[0]["enabled"], "the group must never filter anything")
+
+    def test_the_last_phone_removed_from_the_page_closes_the_relay_connection(self):
+        self.agent.link = pb.RelayLink("ws://127.0.0.1:1/v1/box", self.agent.route_secret, self.agent._on_frame)
+        self.addCleanup(self.agent.link.want, False)
+        phone, _, _ = self.pair()
+        self.assertTrue(self.agent.link.wanted())
+        self.agent.mirror_once()
+        _, j = self.group()
+        j["remove"] = [j["phones"][0]["id"]]
+        self.set_comment(json.dumps(j))
+        self.agent.mirror_once()
+        self.assertFalse(self.agent.link.wanted())
+        self.assertEqual(self.group()[1]["phones"], [])
+
+    def test_nothing_is_written_after_sinko_was_removed_on_purpose(self):
+        self.pair()
+        with open(os.path.join(self.state_dir, "removed"), "w") as fh:
+            fh.write("1\n")
+        self.assertFalse(self.agent.mirror_once())
+        self.assertIsNone(self.group()[0])
+
+    def test_the_mock_runs_the_real_agent_and_says_so_in_box_json(self):
+        agent = mock_pihole.start_remote_agent(self.pihole, self.httpd.server_port, agent_port=0)
+        self.addCleanup(agent.stop)
+        self.assertEqual(self.pihole.box_info["remote"]["v"], 1)
+        port = self.pihole.box_info["remote"]["port"]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/remote/v1/pair", body=json.dumps({"v": 1, "phoneKey": Phone().key_b64, "name": "mock"}),
+                     headers={"sid": self.sid})
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        agent._mirror_wake.set()
+        for _ in range(100):
+            if self.group()[0]:
+                break
+            time.sleep(0.05)
+        self.assertEqual([p["name"] for p in self.group()[1]["phones"]], ["mock"])
+
+
+# ---------------------------------------------------------------- pairing over http, and the relay over a WebSocket
+
+class HttpServer(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.server = pb.RemoteServer(self.agent, ("127.0.0.1", 0))
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+
+    def call(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=None if body is None else json.dumps(body), headers=headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, (json.loads(data) if data else None)
+
+    def test_pair_list_and_unpair_over_http(self):
+        phone = Phone()
+        status, _, answer = self.call("POST", "/remote/v1/pair", {"v": 1, "phoneKey": phone.key_b64, "name": "iPhone"}, {"sid": self.sid})
+        self.assertEqual((status, answer["route"]), (200, self.agent.route))
+        status, _, answer = self.call("GET", "/remote/v1/phones", headers={"sid": self.sid})
+        self.assertEqual([p["name"] for p in answer["phones"]], ["iPhone"])
+        status, _, _ = self.call("POST", "/remote/v1/unpair", {"v": 1, "id": answer["phones"][0]["id"]}, {"sid": self.sid})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.agent.store.phones(), [])
+        self.assertEqual(self.call("POST", "/remote/v1/pair", {"v": 1, "phoneKey": phone.key_b64})[0], 401)
+        self.assertEqual(self.call("GET", "/remote/v1/other")[0], 404)
+        self.assertEqual(self.call("POST", "/api/auth", {})[0], 404, "the agent's port is not a way to Pi-hole")
+
+    def test_no_other_site_may_read_the_answers(self):
+        # Only the app asks here (it is native). The page reads pb-remote through Pi-hole instead: Pi-hole's own content security
+        # policy (connect-src 'self') would stop it from asking another port anyway.
+        status, headers, _ = self.call("GET", "/remote/v1/phones", headers={"Origin": "http://127.0.0.1", "sid": self.sid})
+        self.assertEqual(status, 200)
+        self.assertNotIn("access-control-allow-origin", headers)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("OPTIONS", "/remote/v1/phones", headers={"Origin": "http://127.0.0.1", "Access-Control-Request-Headers": "sid"})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 501, "no preflight is answered")
+        self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+
+    def test_a_big_body_is_refused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/remote/v1/pair", body=b"x" * 5000, headers={"sid": self.sid})
+        self.assertEqual(conn.getresponse().status, 413)
+        conn.close()
+
+    def test_only_home_network_addresses(self):
+        for ok in ("192.168.1.5", "10.0.0.2", "172.16.4.4", "127.0.0.1", "fe80::1", "fd00::5", "::ffff:192.168.1.5"):
+            self.assertTrue(pb._remote_peer_ok(ok), ok)
+        for bad in ("8.8.8.8", "2001:4860::8888", "::ffff:8.8.8.8", "0.0.0.0", "garbage", ""):
+            self.assertFalse(pb._remote_peer_ok(bad), bad)
+
+
+class FakeRelay:
+    """The relay's box side (the app's relay/server.mts): WebSocket, hello {route, secret} checked, {"ok":true}, pings, frames."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.hellos = []
+        self.conns = []
+        self.answers = {}
+        self.cond = threading.Condition()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    @staticmethod
+    def _frame(opcode, data):
+        n = len(data)
+        head = bytes([0x80 | opcode]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n) if n < 65536
+                                         else bytes([127]) + struct.pack(">Q", n))
+        return head + data
+
+    def _read(self, c, buf):
+        while True:
+            if len(buf) >= 2:
+                n, at = buf[1] & 0x7F, 2
+                if n == 126 and len(buf) >= 4:
+                    n, at = struct.unpack(">H", bytes(buf[2:4]))[0], 4
+                elif n == 127 and len(buf) >= 10:
+                    n, at = struct.unpack(">Q", bytes(buf[2:10]))[0], 10
+                if n < 126 or at > 2:
+                    assert buf[1] & 0x80, "a client frame must be masked"
+                    if len(buf) >= at + 4 + n:
+                        mask = bytes(buf[at:at + 4])
+                        data = bytes(b ^ mask[i % 4] for i, b in enumerate(buf[at + 4:at + 4 + n]))
+                        op = buf[0] & 0x0F
+                        del buf[:at + 4 + n]
+                        return op, data
+            chunk = c.recv(65536)
+            if not chunk:
+                raise ConnectionError
+            buf += chunk
+
+    def _serve(self, c):
+        req = b""
+        while b"\r\n\r\n" not in req:
+            req += c.recv(4096)
+        if not req.startswith(b"GET /v1/box HTTP/1.1\r\n"):          # the real relay drops any other upgrade
+            c.close()
+            return
+        key = [ln.split(b":", 1)[1].strip() for ln in req.split(b"\r\n") if ln.lower().startswith(b"sec-websocket-key")][0]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        buf = bytearray()
+        try:
+            op, data = self._read(c, buf)
+            hello = json.loads(data)
+            ok = op == 1 and hashlib.sha256(bytes.fromhex(hello["secret"])).hexdigest()[:32] == hello["route"]
+            with self.cond:
+                self.hellos.append(hello)
+                if not ok:
+                    c.sendall(self._frame(8, struct.pack(">H", 4003)))
+                    return
+                self.conns.append(c)
+                self.cond.notify_all()
+            c.sendall(self._frame(1, b'{"ok":true}'))
+            c.sendall(self._frame(9, b"ping"))
+            while True:
+                op, data = self._read(c, buf)
+                with self.cond:
+                    if op == 10:
+                        self.answers["pong"] = data
+                    elif op == 2:
+                        self.answers[data[:16]] = data[16:]
+                    elif op == 8:
+                        self.answers["closed"] = True
+                        return
+                    self.cond.notify_all()
+        except (ConnectionError, OSError, ValueError, AssertionError):
+            pass
+        finally:
+            with self.cond:
+                if c in self.conns:
+                    self.conns.remove(c)
+                self.cond.notify_all()
+            c.close()
+
+    def send(self, data):
+        with self.cond:
+            self.conns[-1].sendall(self._frame(2, data))
+
+    def wait(self, test, timeout=10):
+        with self.cond:
+            return self.cond.wait_for(test, timeout)
+
+    def close(self):
+        self.sock.close()
+        with self.cond:
+            for c in self.conns:
+                try:
+                    c.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+class RelayConnection(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.relay = FakeRelay()
+        self.addCleanup(self.relay.close)
+        self.agent = pb.RemoteAgent(self.agent.store, base_url=self.agent.base, relay_url="ws://127.0.0.1:%d" % self.relay.port)
+        self.assertEqual(self.agent.link.url, "ws://127.0.0.1:%d/v1/box" % self.relay.port, "the relay's box side")
+        self.agent.link.backoff = (0.05, 0.2)
+        self.addCleanup(self.agent.link.want, False)
+
+    def test_no_connection_until_a_phone_is_paired_and_none_after_the_last_is_removed(self):
+        self.agent.start()
+        time.sleep(0.3)
+        self.assertEqual(self.relay.hellos, [], "nothing leaves the home network before a phone is paired")
+        phone, status, answer = self.pair()
+        self.assertEqual(status, 200)
+        self.assertTrue(self.agent.link.connected.is_set(), "pairing answers once the relay took the route")
+        self.assertEqual(self.relay.hellos[0], {"route": answer["route"], "secret": self.agent.route_secret.hex()})
+        self.assertTrue(self.relay.wait(lambda: self.relay.answers.get("pong") == b"ping"), "a ping gets its pong")
+
+        msg1, finish = phone.request(self.agent.box_public, ts=time.time(), headers={"sid": self.sid}, p="/api/groups")
+        rid = os.urandom(16)
+        self.relay.send(rid + pb.noise_frame(msg1))
+        self.assertTrue(self.relay.wait(lambda: rid in self.relay.answers))
+        self.assertEqual(json.loads(finish(self.relay.answers[rid][1:]))["s"], 200)
+
+        self.relay.send(b"short")                                       # no id: ignored
+        rid2 = os.urandom(16)
+        self.relay.send(rid2 + b"\x01garbage")
+        self.assertTrue(self.relay.wait(lambda: rid2 in self.relay.answers))
+        self.assertEqual(self.relay.answers[rid2], b'\x02{"e":"damaged"}')
+
+        self.assertEqual(self.agent.unpair(self.sid, {"v": 1, "phoneKey": phone.key_b64}), (200, {"v": 1}))
+        self.assertTrue(self.relay.wait(lambda: not self.relay.conns), "the last phone gone closes the connection")
+        self.assertFalse(self.agent.link.wanted())
+
+    def test_a_phone_that_unpairs_from_away_gets_its_answer_before_the_connection_closes(self):
+        phone, _, _ = self.pair()
+        msg1, finish = phone.request(self.agent.box_public, m="POST", p="/remote/v1/unpair", headers={"sid": self.sid},
+                                     body=b'{"v":1}', ts=time.time())
+        rid = os.urandom(16)
+        self.relay.send(rid + pb.noise_frame(msg1))
+        self.assertTrue(self.relay.wait(lambda: rid in self.relay.answers), "the answer came before the close")
+        self.assertEqual(json.loads(finish(self.relay.answers[rid][1:]))["s"], 200)
+        self.assertTrue(self.relay.wait(lambda: not self.relay.conns), "then the last phone gone closes the connection")
+        self.assertEqual(self.agent.store.phones(), [])
+
+    def test_it_comes_back_after_the_relay_drops_it(self):
+        self.pair()
+        self.assertTrue(self.relay.wait(lambda: len(self.relay.conns) == 1))
+        with self.relay.cond:
+            self.relay.conns[0].shutdown(socket.SHUT_RDWR)
+        self.assertTrue(self.relay.wait(lambda: len(self.relay.hellos) >= 2), "reconnected with back-off")
+        self.assertTrue(self.relay.wait(lambda: len(self.relay.conns) == 1))
+
+    def test_a_relay_address_that_is_not_wss_is_refused(self):
+        self.assertEqual(pb.remote_relay_url({}), "wss://relay.sayedho.me")
+        self.assertEqual(pb.remote_relay_url({"SINKO_RELAY": "wss://relay.example/"}), "wss://relay.example")
+        self.assertEqual(pb.remote_relay_url({"SINKO_RELAY": "ws://127.0.0.1:8091"}), "ws://127.0.0.1:8091")
+        for bad in ("ws://relay.example", "https://relay.example", "relay.example", "wss://"):
+            with self.assertRaises(ValueError):
+                pb.remote_relay_url({"SINKO_RELAY": bad})
+
+
+if __name__ == "__main__":
+    unittest.main()

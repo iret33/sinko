@@ -26,6 +26,8 @@ Commands
                again). Nothing is sent anywhere.
   box-info     Print what the page may know about this box (/pb/box.json); --write puts it in the page folder.
                The scheduler refreshes that file every five minutes: the page reads it as the scheduler's heartbeat.
+  remote       The agent that lets the parent's paired phones reach the box from away (systemd runs it as
+               sinko-remote.service); --phones lists the phones, --forget-all removes them all.
   use-mac      Re-register children that were added by IP address under their MAC address.
   remove       Delete everything this add-on created inside Pi-hole. A device that also has a group of yours stays
                (without this add-on's groups); one that was registered only for this add-on goes.
@@ -53,22 +55,31 @@ Only the Python 3 standard library is used.
 from __future__ import annotations
 
 import argparse
+import array
+import base64
+import collections
 import datetime as dt
+import email.utils
 import fcntl
 import gzip
 import hashlib
+import hmac
 import http.client
+import http.server
 import ipaddress
 import json
 import logging
 import math
 import os
+import queue
 import random
 import re
+import select
 import secrets
 import shutil
 import signal
 import socket
+import socketserver
 import ssl
 import stat
 import struct
@@ -2925,8 +2936,8 @@ def system_hostname():
     return name if LABEL_RE.match(name) else None
 
 
-def box_info(conf=None, ip="default", when=None, mdns=None) -> dict:
-    """The content of /pb/box.json: {"v":1,"api","version","boxId","hostname","ip","tz","utcOffset","counter","mdns","at"}.
+def box_info(conf=None, ip="default", when=None, mdns=None, remote=None) -> dict:
+    """The content of /pb/box.json: {"v":1,"api","version","boxId","hostname","ip","tz","utcOffset","counter","mdns","remote","at"}.
     `api` is BOX_API. `boxId` is this box's own random number (box_id), so that the app knows the box again at another
     address, and `hostname` the name it answers to as <hostname>.local (null when either is not known). `ip` is the
     default-route IPv4 address (what the router's DNS setting needs; the page never puts a name there), null when the
@@ -2934,7 +2945,9 @@ def box_info(conf=None, ip="default", when=None, mdns=None) -> dict:
     clock. The file is readable by everybody on the home network: the box id and the host name tell one box from another
     (avahi announces the name anyway), and the name is the owner's choice on an own install, which can say something about
     the family. Nothing else about the family is in it: not the local name of the page, the children, the rules or the
-    counter's id or address."""
+    counter's id or address. `remote` is {"v":1,"port":REMOTE_PORT} while the agent that lets paired phones reach the box
+    from away runs (sinko-remote.service, whether or not a phone is paired), else null: the app offers "Reach from away"
+    only then. It says nothing about the phones."""
     conf = read_config() if conf is None else conf
     if ip == "default":
         try:
@@ -2943,10 +2956,13 @@ def box_info(conf=None, ip="default", when=None, mdns=None) -> dict:
             ip = None
     if mdns is None:
         mdns = unit_active("avahi-daemon")
+    if remote is None:
+        remote = remote_installed()
     now = time.time() if when is None else when
     return {"v": 1, "api": BOX_API, "version": VERSION, "boxId": box_id(), "hostname": system_hostname(),
             "ip": ip if valid_lan_ip(ip) else None, "tz": timezone_name(), "utcOffset": utc_offset_text(),
-            "counter": bool(telemetry_url(conf)), "mdns": bool(mdns), "at": int(now)}
+            "counter": bool(telemetry_url(conf)), "mdns": bool(mdns),
+            "remote": {"v": 1, "port": REMOTE_PORT} if remote else None, "at": int(now)}
 
 
 def box_info_path(root=None):
@@ -2957,14 +2973,14 @@ def box_info_path(root=None):
     return os.path.join(folder, BOX_INFO_FILE) if os.path.isdir(folder) else None
 
 
-def write_box_info(conf=None, ip="default", force: bool = False, root=None, when=None, mdns=None) -> str:
+def write_box_info(conf=None, ip="default", force: bool = False, root=None, when=None, mdns=None, remote=None) -> str:
     """Write /pb/box.json (atomically, mode 644) when its content changed or the file is older than BOX_INFO_MAX_AGE.
     Returns "written", "unchanged" or "nowhere" (there is no page folder: nothing to write, and that is not an error).
     Raises OSError when the file cannot be written."""
     path = box_info_path(root)
     if path is None:
         return "nowhere"
-    info = box_info(conf, ip, when, mdns)
+    info = box_info(conf, ip, when, mdns, remote)
     old = read_json_file(path)
     if not force and isinstance(old, dict) and _is_number(old.get("at")):
         same = {k: v for k, v in old.items() if k != "at"} == {k: v for k, v in info.items() if k != "at"}
@@ -6170,7 +6186,7 @@ def render_diagnose(facts: dict, findings: list) -> list:
     groups = facts["groups"]
     add("Blocking: %s" % (facts.get("blocking") or "unknown"))
     add("\nGroups (enabled = the service is blocked)")
-    for name in sorted(n for n in groups if n.startswith("pb-") and n not in (G_STATE, G_LEDGER)):
+    for name in sorted(n for n in groups if n.startswith("pb-") and n not in (G_STATE, G_LEDGER, G_REMOTE)):
         if name.startswith(SVC_PREFIX) and name[len(SVC_PREFIX):] not in [t["id"] for t in facts["targets"]]:
             continue
         add("  %-24s %s" % (name, "ENABLED" if groups[name].get("enabled") else "disabled"))
@@ -6742,6 +6758,1231 @@ def cmd_remove(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- #
+# Reaching the box from away (`sinko remote`, its own unit sinko-remote.service)
+# --------------------------------------------------------------------------- #
+# The app can control the box when the phone is not at home. At home, signed in, a phone gives the agent its public key
+# (pairing, on REMOTE_PORT of the home network only); away, it sends each request through Sinko's relay, encrypted end to end
+# with one Noise_IK_25519_ChaChaPoly_SHA256 handshake per request, and the agent hands it to Pi-hole on 127.0.0.1 and seals
+# the answer the same way. The relay passes bytes it cannot read. The app's side, the protocol and its fixed-key test vector
+# are in the app (src/remote/noise.ts, test/remote/noise-vector.json); tests/test_remote.py checks this side against that
+# vector byte for byte. architecture.md, "Reaching the box from away", has the rules; docs/privacy.md what the relay sees.
+#
+# Only the standard library, like the rest of the program: X25519 (RFC 7748), ChaCha20-Poly1305 (RFC 8439) and the
+# Noise handshake are written out below. ChaCha20 runs on many blocks at once in Python's big integers (one 64-bit lane
+# per block), which makes it fast enough for the board (an answer of a few MiB takes seconds, not minutes).
+
+REMOTE_DIR_DEFAULT = "/etc/sinko/remote"
+REMOTE_PORT = 8790
+REMOTE_UNIT = "sinko-remote"
+REMOTE_RELAY_DEFAULT = "wss://relay.sayedho.me"
+REMOTE_PROTOCOL = b"Noise_IK_25519_ChaChaPoly_SHA256"
+REMOTE_PROLOGUE = b"sinko-remote/1"
+REMOTE_TIME_WINDOW = 300                # a request's `ts` may be this far from the box's clock (s)
+REMOTE_REPLAY_SECONDS = 600             # message 1's ephemeral key is remembered this long: the same message is refused
+REMOTE_MAX_PHONES = 10
+REMOTE_NAME_MAX = 40
+REMOTE_PAIR_TRIES = 5                   # pairing tries a minute, all phones together
+REMOTE_AT_ONCE = 4                      # requests handled at once; more get a clear "busy"
+REMOTE_MAX_FRAME = 8 * 1024 * 1024      # the relay closes the box's connection for a bigger message (its MAX_ANSWER)
+REMOTE_MAX_INCOMING = 1024 * 1024 + 16  # the relay takes at most 1 MiB from a phone, plus the 16-byte id
+REMOTE_LAST_USED_EVERY = 3600           # `lastUsed` is written at most once an hour (the memory card)
+REMOTE_PIHOLE_TIMEOUT = 18              # below the relay's 25 s wait for the answer
+REMOTE_BACKOFF_FIRST = 5
+REMOTE_BACKOFF_MAX = 300
+REMOTE_IDLE = 75                        # the relay pings every 30 s: this long without a byte means the link is gone
+REMOTE_GUARD_EVERY = 60                 # how long the answer of the session-free check is trusted (s)
+REMOTE_ID_LEN = 16
+G_REMOTE = "pb-remote"                  # disabled, never joined: its comment is the page's list of the phones (no keys)
+REMOTE_MIRROR_EVERY = 30                # how often the agent looks at pb-remote for phones the page asked it to remove (s)
+REMOTE_MIRROR_USED_SLACK = 86400        # a phone's `lastUsed` in pb-remote may be this far behind: every group write reloads Pi-hole's lists
+FRAME_NOISE = 1
+FRAME_ERROR = 2
+REMOTE_REQUEST_HEADERS = ("sid", "content-type", "accept")
+REMOTE_ANSWER_HEADERS = ("date", "content-type", "content-disposition")
+REMOTE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+_REMOTE_PATH_RE = re.compile(r"^/(?:api|pb)/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*(?:\?[A-Za-z0-9._~!$&'()*+,;=:@/?%-]*)?\Z")
+_REMOTE_HEADER_VALUE_RE = re.compile(r"^[\x20-\x7e]{0,512}\Z")
+
+# ---- X25519 (RFC 7748) --------------------------------------------------------
+
+_P25519 = 2 ** 255 - 19
+
+
+def x25519(scalar: bytes, point: bytes) -> bytes:
+    """The X25519 function: scalar * point, both 32 bytes. The ladder swaps by arithmetic, never by a branch on the key's
+    bits. Raises ValueError for a point of small order (the result would be all zeros), as the app's library does."""
+    if len(scalar) != 32 or len(point) != 32:
+        raise ValueError("an X25519 key is 32 bytes")
+    k = bytearray(scalar)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    n = int.from_bytes(bytes(k), "little")
+    x1 = int.from_bytes(point, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    p = _P25519
+    for t in range(254, -1, -1):
+        bit = (n >> t) & 1
+        swap ^= bit
+        mask = -swap                     # 0 or -1 (all ones)
+        d = mask & (x2 ^ x3)
+        x2, x3 = x2 ^ d, x3 ^ d
+        d = mask & (z2 ^ z3)
+        z2, z3 = z2 ^ d, z3 ^ d
+        swap = bit
+        a = x2 + z2
+        aa = a * a % p
+        b = x2 - z2
+        bb = b * b % p
+        e = aa - bb
+        c = x3 + z3
+        dd = x3 - z3
+        da = dd * a % p
+        cb = c * b % p
+        x3 = (da + cb) * (da + cb) % p
+        z3 = x1 * (da - cb) * (da - cb) % p
+        x2 = aa * bb % p
+        z2 = e * (aa + 121665 * e) % p
+    mask = -swap
+    d = mask & (x2 ^ x3)
+    x2 = x2 ^ d
+    d = mask & (z2 ^ z3)
+    z2 = z2 ^ d
+    out = (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+    if out == bytes(32):
+        raise ValueError("small-order point")
+    return out
+
+
+def x25519_public(secret: bytes) -> bytes:
+    return x25519(secret, (9).to_bytes(32, "little"))
+
+
+# ---- ChaCha20-Poly1305 (RFC 8439) ----------------------------------------------
+
+_CHACHA_LANES = 4096                    # blocks computed together: 256 KiB of key stream, a few MiB of memory
+
+
+def _lanes_from_words(words, n: int) -> int:
+    """One big integer holding n 32-bit words, one per 64-bit lane (lane 0 lowest)."""
+    arr = array.array("Q", words)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return int.from_bytes(arr.tobytes(), "little")
+
+
+def _chacha20_stream(key: bytes, nonce: bytes, counter: int, nblocks: int) -> bytes:
+    rep = ((1 << (64 * nblocks)) - 1) // ((1 << 64) - 1)          # 1 in every lane
+    mask = rep * 0xFFFFFFFF
+    k = struct.unpack("<8I", key)
+    nn = struct.unpack("<3I", nonce)
+    init = [0x61707865 * rep, 0x3320646E * rep, 0x79622D32 * rep, 0x6B206574 * rep] + [w * rep for w in k] + \
+        [_lanes_from_words(range(counter, counter + nblocks), nblocks)] + [w * rep for w in nn]
+    x = list(init)
+
+    def quarter(a, b, c, d):
+        xa, xb, xc, xd = x[a], x[b], x[c], x[d]
+        xa = (xa + xb) & mask
+        xd ^= xa
+        xd = ((xd << 16) | (xd >> 16)) & mask      # a bit shifted out of a lane lands in the next lane's upper half: masked off
+        xc = (xc + xd) & mask
+        xb ^= xc
+        xb = ((xb << 12) | (xb >> 20)) & mask
+        xa = (xa + xb) & mask
+        xd ^= xa
+        xd = ((xd << 8) | (xd >> 24)) & mask
+        xc = (xc + xd) & mask
+        xb ^= xc
+        xb = ((xb << 7) | (xb >> 25)) & mask
+        x[a], x[b], x[c], x[d] = xa, xb, xc, xd
+
+    for _ in range(10):
+        quarter(0, 4, 8, 12)
+        quarter(1, 5, 9, 13)
+        quarter(2, 6, 10, 14)
+        quarter(3, 7, 11, 15)
+        quarter(0, 5, 10, 15)
+        quarter(1, 6, 11, 12)
+        quarter(2, 7, 8, 13)
+        quarter(3, 4, 9, 14)
+    out = array.array("I", bytes(64 * nblocks))
+    for i in range(16):
+        lanes = array.array("I", ((x[i] + init[i]) & mask).to_bytes(8 * nblocks, "little"))
+        if sys.byteorder != "little":
+            lanes.byteswap()
+        out[i::16] = lanes[0::2]
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+def chacha20_xor(key: bytes, nonce: bytes, counter: int, data: bytes) -> bytes:
+    """ChaCha20 (RFC 8439, 96-bit nonce) of `data` from block `counter`."""
+    out = []
+    for at in range(0, len(data), 64 * _CHACHA_LANES):
+        part = data[at:at + 64 * _CHACHA_LANES]
+        stream = _chacha20_stream(key, nonce, counter + at // 64, (len(part) + 63) // 64)[:len(part)]
+        out.append((int.from_bytes(part, "little") ^ int.from_bytes(stream, "little")).to_bytes(len(part), "little"))
+    return b"".join(out)
+
+
+def poly1305(key: bytes, msg: bytes) -> bytes:
+    r = int.from_bytes(key[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    s = int.from_bytes(key[16:32], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    full = len(msg) - len(msg) % 16
+    for i in range(0, full, 16):
+        acc = (acc + int.from_bytes(msg[i:i + 16], "little") + (1 << 128)) * r % p
+    if full < len(msg):
+        tail = msg[full:]
+        acc = (acc + int.from_bytes(tail, "little") + (1 << (8 * len(tail)))) * r % p
+    return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def _aead_tag(key: bytes, nonce: bytes, ad: bytes, ct: bytes) -> bytes:
+    otk = _chacha20_stream(key, nonce, 0, 1)[:32]
+    pad = lambda b: bytes(-len(b) % 16)      # noqa: E731
+    return poly1305(otk, ad + pad(ad) + ct + pad(ct) + struct.pack("<QQ", len(ad), len(ct)))
+
+
+def aead_encrypt(key: bytes, nonce: bytes, ad: bytes, plain: bytes) -> bytes:
+    ct = chacha20_xor(key, nonce, 1, plain)
+    return ct + _aead_tag(key, nonce, ad, ct)
+
+
+def aead_decrypt(key: bytes, nonce: bytes, ad: bytes, sealed: bytes) -> bytes:
+    if len(sealed) < 16:
+        raise ValueError("too short")
+    ct, tag = sealed[:-16], sealed[-16:]
+    if not hmac.compare_digest(_aead_tag(key, nonce, ad, ct), tag):
+        raise ValueError("not authentic")
+    return chacha20_xor(key, nonce, 1, ct)
+
+
+# ---- Noise IK, the responder (the box) -------------------------------------------
+
+
+class _NoiseState:
+    """Noise's SymmetricState and CipherState (sections 5.1, 5.2) for this one protocol."""
+
+    def __init__(self):
+        name = REMOTE_PROTOCOL
+        self.h = name + bytes(32 - len(name)) if len(name) <= 32 else hashlib.sha256(name).digest()
+        self.ck = self.h
+        self.k = None
+        self.n = 0
+
+    def mix_hash(self, data: bytes) -> None:
+        self.h = hashlib.sha256(self.h + data).digest()
+
+    def mix_key(self, ikm: bytes) -> None:
+        prk = hmac.new(self.ck, ikm, hashlib.sha256).digest()
+        self.ck = hmac.new(prk, b"\x01", hashlib.sha256).digest()
+        self.k = hmac.new(prk, self.ck + b"\x02", hashlib.sha256).digest()
+        self.n = 0
+
+    def _nonce(self) -> bytes:
+        nonce = bytes(4) + struct.pack("<Q", self.n)
+        self.n += 1
+        return nonce
+
+    def encrypt_and_hash(self, plain: bytes) -> bytes:
+        ct = aead_encrypt(self.k, self._nonce(), self.h, plain) if self.k else plain
+        self.mix_hash(ct)
+        return ct
+
+    def decrypt_and_hash(self, ct: bytes) -> bytes:
+        plain = aead_decrypt(self.k, self._nonce(), self.h, ct) if self.k else ct
+        self.mix_hash(ct)
+        return plain
+
+
+class NoiseResponse:
+    """The box's side of one request: `noise_respond` read message 1; `reply` makes message 2 (once)."""
+
+    def __init__(self, state, re_key: bytes, phone_key: bytes, payload: bytes):
+        self._state = state
+        self.ephemeral = re_key
+        self.phone_key = phone_key
+        self.payload = payload
+        self._done = False
+
+    def reply(self, answer: bytes, ephemeral_secret: bytes | None = None) -> bytes:
+        """Message 2 with `answer`. `ephemeral_secret` is for the test vector only."""
+        if self._done:
+            raise ValueError("this handshake is finished")
+        self._done = True
+        s = self._state
+        e = ephemeral_secret or os.urandom(32)
+        e_pub = x25519_public(e)
+        s.mix_hash(e_pub)                                   # e
+        s.mix_key(x25519(e, self.ephemeral))                # ee
+        s.mix_key(x25519(e, self.phone_key))                # se
+        return e_pub + s.encrypt_and_hash(answer)
+
+
+def noise_respond(box_secret: bytes, box_public: bytes, message: bytes) -> NoiseResponse:
+    """Read message 1 (e, es, s, ss and the request). Raises ValueError when it is damaged or not made for this box."""
+    if len(message) < 32 + 32 + 16 + 16:
+        raise ValueError("too short")
+    s = _NoiseState()
+    s.mix_hash(REMOTE_PROLOGUE)
+    s.mix_hash(box_public)                                  # <- s
+    re_key = message[:32]
+    s.mix_hash(re_key)                                      # e
+    s.mix_key(x25519(box_secret, re_key))                   # es
+    phone_key = s.decrypt_and_hash(message[32:80])          # s
+    s.mix_key(x25519(box_secret, phone_key))                # ss
+    payload = s.decrypt_and_hash(message[80:])
+    return NoiseResponse(s, re_key, phone_key, payload)
+
+
+def remote_route(secret: bytes) -> str:
+    """The relay's routing id: hex(sha256(secret))[0:32]. Only the box knows the secret, so only the box can take the route."""
+    return hashlib.sha256(secret).hexdigest()[:32]
+
+
+def noise_frame(message: bytes) -> bytes:
+    return bytes([FRAME_NOISE]) + message
+
+
+def error_frame(error: str) -> bytes:
+    return bytes([FRAME_ERROR]) + json.dumps({"e": error}, separators=(",", ":")).encode()
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(text, size=None):
+    """Strict base64 -> bytes, or None."""
+    if not isinstance(text, str):
+        return None
+    try:
+        raw = base64.b64decode(text.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        return None
+    return raw if size is None or len(raw) == size else None
+
+
+def parse_remote_request(payload: bytes):
+    """The request inside message 1, checked like the app's parseRequest; None when it is not one."""
+    try:
+        j = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(j, dict) or j.get("v") != 1 or not _is_number(j.get("ts")) or not isinstance(j.get("m"), str) \
+            or not isinstance(j.get("p"), str) or not isinstance(j.get("h"), dict) \
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in j["h"].items()):
+        return None
+    if "b" in j and j["b"] is not None and not isinstance(j["b"], str):
+        return None
+    return j
+
+
+def remote_path_ok(path: str) -> bool:
+    """A path the agent passes to Pi-hole: /api/... or /pb/..., plain characters, no dot segments, no escaped dots,
+    slashes or backslashes (so nothing can climb out of those two)."""
+    if not isinstance(path, str) or len(path) > 2048 or not _REMOTE_PATH_RE.match(path):
+        return False
+    plain = path.split("?", 1)[0]
+    if re.search(r"%(?:2e|2f|5c|00)", plain, re.I):
+        return False
+    return not any(seg in (".", "..") for seg in plain.split("/"))
+
+
+# ---- what the agent keeps (/etc/sinko/remote, root only) ---------------------------
+
+
+def remote_dir() -> str:
+    return os.environ.get("SINKO_REMOTE_DIR") or REMOTE_DIR_DEFAULT
+
+
+def remote_relay_url(conf: dict | None = None) -> str:
+    """The relay's address: SINKO_RELAY in the settings, else Sinko's own. wss only; ws only to a loopback address
+    (tests and a relay on the same machine)."""
+    conf = read_config() if conf is None else conf
+    url = (os.environ.get("SINKO_RELAY") or conf.get("SINKO_RELAY") or REMOTE_RELAY_DEFAULT).rstrip("/")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "wss" and parts.hostname:
+        return url
+    if parts.scheme == "ws" and parts.hostname in ("127.0.0.1", "localhost", "::1"):
+        return url
+    raise ValueError("the relay's address must be wss:// (ws:// only to this machine): %r" % url)
+
+
+class RemoteStore:
+    """box.key (the box's X25519 private key), route.secret (32 random bytes) and phones.json, made on first use.
+    tools/seal.sh removes the folder, so every box made from an image makes its own."""
+
+    def __init__(self, folder: str | None = None):
+        self.folder = folder or remote_dir()
+        self.lock = threading.RLock()
+        self._phones = None
+
+    def _path(self, name: str) -> str:
+        return os.path.join(self.folder, name)
+
+    def _ensure_folder(self) -> None:
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        os.chmod(self.folder, 0o700)
+
+    def _secret_file(self, name: str) -> bytes:
+        with self.lock:
+            try:
+                with open(self._path(name), "rb") as fh:
+                    raw = fh.read(64)
+                if len(raw) == 32:
+                    return raw
+                log.warning("remote: %s is damaged; making a new one (paired phones must pair again)", name)
+            except FileNotFoundError:
+                pass
+            self._ensure_folder()
+            raw = secrets.token_bytes(32)
+            atomic_write(self._path(name), raw, 0o600)
+            return raw
+
+    def box_secret(self) -> bytes:
+        return self._secret_file("box.key")
+
+    def route_secret(self) -> bytes:
+        return self._secret_file("route.secret")
+
+    def phones(self) -> list:
+        with self.lock:
+            if self._phones is None:
+                raw = read_json_file(self._path("phones.json"), [])
+                keep = []
+                for p in raw if isinstance(raw, list) else []:
+                    if isinstance(p, dict) and _unb64(p.get("key"), 32) is not None:
+                        keep.append({"key": p["key"], "name": p.get("name") if isinstance(p.get("name"), str) else "",
+                                     "added": int(p["added"]) if _is_number(p.get("added")) else 0,
+                                     "lastUsed": int(p["lastUsed"]) if _is_number(p.get("lastUsed")) else 0})
+                self._phones = keep[:REMOTE_MAX_PHONES]
+            return [dict(p) for p in self._phones]
+
+    def save_phones(self, phones: list) -> None:
+        with self.lock:
+            self._ensure_folder()
+            atomic_write(self._path("phones.json"), json.dumps(phones, separators=(",", ":")), 0o600)
+            self._phones = [dict(p) for p in phones]
+
+    def find(self, key_b64: str):
+        return next((p for p in self.phones() if p["key"] == key_b64), None)
+
+
+def remote_phone_id(key_b64: str) -> str:
+    """What the page knows a phone by: not its key, a short hash of it."""
+    return hashlib.sha256(key_b64.encode("ascii")).hexdigest()[:16]
+
+
+_REMOTE_ID_RE = re.compile(r"^[0-9a-f]{16}\Z")
+
+
+def remote_mirror(phones: list) -> dict:
+    """pb-remote's comment for these phones: {"v":1,"phones":[{"id","name","added","lastUsed"}],"remove":[]}."""
+    return {"v": 1, "phones": [{"id": remote_phone_id(p["key"]), "name": p["name"], "added": p["added"], "lastUsed": p["lastUsed"]}
+                               for p in phones], "remove": []}
+
+
+def parse_remote_mirror(comment):
+    """pb-remote's comment as {"phones": [...], "remove": [ids]}, or None when it is not what the agent writes (a hand edit, an
+    older backup): it is then written again. Only `remove` is ever acted on, and only as ids of phones the box has: the list
+    of phones in it is the agent's copy for the page, never read back as phones."""
+    try:
+        j = json.loads(comment) if isinstance(comment, str) and comment else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(j, dict) or j.get("v") != 1 or not isinstance(j.get("phones"), list):
+        return None
+    phones = []
+    for p in j["phones"]:
+        if not (isinstance(p, dict) and isinstance(p.get("id"), str) and _REMOTE_ID_RE.match(p["id"]) and isinstance(p.get("name"), str)
+                and _is_int(p.get("added")) and _is_int(p.get("lastUsed"))):
+            return None
+        phones.append(p)
+    remove = j.get("remove") if isinstance(j.get("remove"), list) else []
+    return {"phones": phones, "remove": [i for i in remove if isinstance(i, str) and _REMOTE_ID_RE.match(i)][:REMOTE_MAX_PHONES * 2]}
+
+
+def same_remote_mirror(have: dict, want: dict) -> bool:
+    """The page's copy says what the box knows: the same phones, names and dates, `lastUsed` within a day, nothing to remove."""
+    if have["remove"] or len(have["phones"]) != len(want["phones"]):
+        return False
+    for a, b in zip(have["phones"], want["phones"]):
+        if (a["id"], a["name"], a["added"]) != (b["id"], b["name"], b["added"]):
+            return False
+        if bool(a["lastUsed"]) != bool(b["lastUsed"]) or abs(a["lastUsed"] - b["lastUsed"]) >= REMOTE_MIRROR_USED_SLACK:
+            return False
+    return True
+
+
+# ---- the relay connection: a WebSocket client (RFC 6455), standard library only -----
+
+
+class WebSocketClosed(Exception):
+    pass
+
+
+class WebSocketLink:
+    """One client WebSocket. All reading and writing happens on the thread that calls `serve`: an SSL socket must not be
+    read and written from two threads at once, so other threads queue what they send (`send_binary`)."""
+
+    GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, url: str, timeout: float = 15, max_message: int = REMOTE_MAX_INCOMING):
+        parts = urllib.parse.urlsplit(url)
+        self.max_message = max_message
+        port = parts.port or (443 if parts.scheme == "wss" else 80)
+        sock = socket.create_connection((parts.hostname, port), timeout=timeout)
+        try:
+            if parts.scheme == "wss":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)   # verified, unlike Pi-hole's
+            key = base64.b64encode(os.urandom(16))
+            host = parts.hostname if parts.port is None else "%s:%d" % (parts.hostname, parts.port)
+            if ":" in (parts.hostname or "") and parts.port is None:
+                host = "[%s]" % parts.hostname
+            path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+            sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: sinko-remote\r\n\r\n"
+                          % (path, host, key.decode())).encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk or len(buf) > 16384:
+                    raise WebSocketClosed("no WebSocket answer")
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            lines = head.decode("latin-1").split("\r\n")
+            if not re.match(r"^HTTP/1\.1 101\b", lines[0]):
+                raise WebSocketClosed("the relay answered %r" % lines[0][:60])
+            fields = {ln.split(":", 1)[0].strip().lower(): ln.split(":", 1)[1].strip() for ln in lines[1:] if ":" in ln}
+            accept = base64.b64encode(hashlib.sha1(key + self.GUID).digest()).decode()
+            if fields.get("sec-websocket-accept") != accept:
+                raise WebSocketClosed("the relay's WebSocket answer is wrong")
+        except BaseException:
+            sock.close()
+            raise
+        # Short reads: the serving loop must get back to the queue of answers quickly. Sending sets its own timeout (_send_raw).
+        sock.settimeout(1)
+        self.sock = sock
+        self.buf = bytearray(rest)
+        self.outbox = queue.Queue()
+        self.wake_r, self.wake_w = socket.socketpair()
+        self.wake_r.setblocking(False)
+        self.closed = False
+        self._partial = None             # (opcode, [chunks]) of a fragmented message
+
+    @staticmethod
+    def frame(opcode: int, payload: bytes) -> bytes:
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        masked = (int.from_bytes(payload, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big") if n else b""
+        return head + mask + masked
+
+    def send_text(self, text: str) -> None:
+        self._queue(self.frame(0x1, text.encode("utf-8")))
+
+    def send_binary(self, data: bytes) -> None:
+        self._queue(self.frame(0x2, data))
+
+    def _queue(self, raw: bytes) -> None:
+        if self.closed:
+            return
+        self.outbox.put(raw)
+        try:
+            self.wake_w.send(b"x")
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Ask the serving thread to end (from any thread)."""
+        self._queue(self.frame(0x8, struct.pack(">H", 1000)))
+        self.outbox.put(None)
+        try:
+            self.wake_w.send(b"x")
+        except OSError:
+            pass
+
+    def _take_frame(self):
+        b = self.buf
+        if len(b) < 2:
+            return None
+        opcode, fin = b[0] & 0x0F, bool(b[0] & 0x80)
+        masked, n, at = bool(b[1] & 0x80), b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, at = struct.unpack(">H", bytes(b[2:4]))[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, at = struct.unpack(">Q", bytes(b[2:10]))[0], 10
+        if n > self.max_message:
+            raise WebSocketClosed("a message from the relay is too big")
+        mask = b""
+        if masked:
+            if len(b) < at + 4:
+                return None
+            mask, at = bytes(b[at:at + 4]), at + 4
+        if len(b) < at + n:
+            return None
+        payload = bytes(b[at:at + n])
+        del b[:at + n]
+        if masked and n:
+            payload = (int.from_bytes(payload, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
+        return opcode, fin, payload
+
+    def _flush(self) -> None:
+        while True:
+            try:
+                raw = self.outbox.get_nowait()
+            except queue.Empty:
+                return
+            if raw is None:
+                self.closed = True
+                raise WebSocketClosed("closed by the box")
+            self._send_raw(raw)
+
+    def _send_raw(self, raw: bytes) -> None:
+        """All of it or an error: an answer of a few MiB to a slow relay takes longer than a read may wait, and a send cut
+        half way would leave the stream unreadable."""
+        self.sock.settimeout(60)
+        try:
+            self.sock.sendall(raw)
+        finally:
+            self.sock.settimeout(1)
+
+    def serve(self, on_text, on_binary, idle: float = REMOTE_IDLE) -> None:
+        """Read and write until the connection ends (raises WebSocketClosed or OSError then). Messages are handed to
+        on_text(str) / on_binary(bytes) on this thread: they must return quickly."""
+        last = time.monotonic()
+        try:
+            while True:
+                self._flush()
+                pending = self.sock.pending() if isinstance(self.sock, ssl.SSLSocket) else 0
+                if not pending:
+                    ready, _, _ = select.select([self.sock, self.wake_r], [], [], 1.0)
+                    if self.wake_r in ready:
+                        try:
+                            self.wake_r.recv(4096)
+                        except OSError:
+                            pass
+                    if self.sock not in ready:
+                        if time.monotonic() - last > idle:
+                            raise WebSocketClosed("the relay went quiet")
+                        continue
+                try:
+                    chunk = self.sock.recv(65536)
+                except (socket.timeout, ssl.SSLWantReadError):
+                    continue                     # a TLS record that held no data (a session ticket), or half a record so far
+                if not chunk:
+                    raise WebSocketClosed("the relay closed the connection")
+                last = time.monotonic()
+                self.buf += chunk
+                while True:
+                    f = self._take_frame()
+                    if f is None:
+                        break
+                    opcode, fin, payload = f
+                    if opcode == 0x9:                                   # ping -> pong
+                        self._send_raw(self.frame(0xA, payload[:125]))
+                    elif opcode == 0xA:
+                        pass
+                    elif opcode == 0x8:
+                        code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                        try:
+                            self._send_raw(self.frame(0x8, payload[:2]))
+                        except OSError:
+                            pass
+                        raise WebSocketClosed("the relay closed the connection (%d)" % code)
+                    elif opcode in (0x1, 0x2, 0x0):
+                        if opcode != 0x0:
+                            self._partial = (opcode, [payload])
+                        elif self._partial is None:
+                            raise WebSocketClosed("a continuation without a start")
+                        else:
+                            self._partial[1].append(payload)
+                        if sum(len(c) for c in self._partial[1]) > self.max_message:
+                            raise WebSocketClosed("a message from the relay is too big")
+                        if fin:
+                            kind, chunks = self._partial
+                            self._partial = None
+                            data = b"".join(chunks)
+                            if kind == 0x1:
+                                on_text(data.decode("utf-8", "replace"))
+                            else:
+                                on_binary(data)
+                    else:
+                        raise WebSocketClosed("an unknown WebSocket opcode")
+        finally:
+            self.closed = True
+            for s in (self.sock, self.wake_r, self.wake_w):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+class RelayLink:
+    """Keeps one WebSocket to the relay while `wanted`: says hello ({route, secret}), hands every binary message to
+    `on_frame(id, frame, send)`, reconnects with back-off (5 s doubling to 5 minutes, with jitter)."""
+
+    def __init__(self, url: str, secret: bytes, on_frame, backoff=(REMOTE_BACKOFF_FIRST, REMOTE_BACKOFF_MAX)):
+        self.url = url
+        self.secret = secret
+        self.route = remote_route(secret)
+        self.on_frame = on_frame
+        self.backoff = backoff
+        self.connected = threading.Event()
+        self._wanted = False
+        self._wake = threading.Event()
+        self._thread = None
+        self._ws = None
+        self._lock = threading.Lock()
+
+    def want(self, yes: bool) -> None:
+        with self._lock:
+            self._wanted = yes
+            if yes and (self._thread is None or not self._thread.is_alive()):
+                self._thread = threading.Thread(target=self._run, name="sinko-relay", daemon=True)
+                self._thread.start()
+            if not yes and self._ws is not None:
+                self._ws.close()
+            self._wake.set()
+
+    def wanted(self) -> bool:
+        return self._wanted
+
+    def _run(self) -> None:
+        delay = self.backoff[0]
+        while self._wanted:
+            self._wake.clear()
+            ok_seen = False
+            try:
+                ws = WebSocketLink(self.url)
+                with self._lock:
+                    if not self._wanted:
+                        ws.close()
+                    self._ws = ws
+                ws.send_text(json.dumps({"route": self.route, "secret": self.secret.hex()}, separators=(",", ":")))
+
+                def on_text(text):
+                    nonlocal ok_seen, delay
+                    try:
+                        j = json.loads(text)
+                    except ValueError:
+                        return
+                    if isinstance(j, dict) and j.get("ok") is True:
+                        ok_seen = True
+                        delay = self.backoff[0]
+                        self.connected.set()
+                        log.info("remote: connected to the relay")
+
+                def on_binary(data):
+                    if ok_seen and len(data) > REMOTE_ID_LEN:
+                        self.on_frame(data[:REMOTE_ID_LEN], data[REMOTE_ID_LEN:], ws.send_binary)
+
+                ws.serve(on_text, on_binary)
+            except (OSError, ValueError, WebSocketClosed) as err:
+                if self._wanted:
+                    log.info("remote: relay connection: %s", short_text(err, 120))
+            finally:
+                self.connected.clear()
+                with self._lock:
+                    self._ws = None
+            if not self._wanted:
+                break
+            wait = delay * (0.5 + random.random())                          # jitter: boxes cut off together do not come back together
+            delay = min(delay * 2, self.backoff[1])
+            self._wake.wait(wait)
+
+
+# ---- the agent ---------------------------------------------------------------------
+
+
+def _remote_error(key: str, message: str) -> dict:
+    return {"error": {"key": key, "message": message, "hint": None}}
+
+
+class RemoteAgent:
+    def __init__(self, store: RemoteStore, base_url: str | None = None, relay_url: str | None = None, clock=time.time,
+                 password: str | None = None):
+        self.store = store
+        self.base = (base_url or discover_base_url()).rstrip("/")
+        # The agent's own Pi-hole session (the command-line password, like the scheduler's): only for pb-remote, the page's copy
+        # of the phones. Nothing from away ever uses it.
+        self.api = Api(self.base, password=password)
+        self._mirror_wake = threading.Event()
+        self._mirror_lock = threading.Lock()      # one look at pb-remote at a time (two would both add the missing group)
+        self._stopping = False
+        self.clock = clock
+        self.box_secret = store.box_secret()
+        self.box_public = x25519_public(self.box_secret)
+        self.route_secret = store.route_secret()
+        self.route = remote_route(self.route_secret)
+        self.link = RelayLink(relay_url.rstrip("/") + "/v1/box", self.route_secret, self._on_frame) if relay_url else None
+        self.seen = {}                        # message 1's ephemeral key (hex) -> when it may be forgotten
+        self.seen_lock = threading.Lock()
+        self.at_once = threading.BoundedSemaphore(REMOTE_AT_ONCE)
+        self.pair_tries = collections.deque()
+        self.pair_lock = threading.Lock()
+        self._guard = (0.0, False)
+
+    # -- Pi-hole on this machine
+    def pihole(self, method: str, path: str, headers: dict, body: bytes | None, limit: int):
+        """(status, headers {lower-case name: value}, body) of one call to Pi-hole; body None when it was longer than
+        `limit`. Redirects are not followed."""
+        parts = urllib.parse.urlsplit(self.base)
+        if parts.scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE          # Pi-hole's own certificate, on 127.0.0.1
+            conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=REMOTE_PIHOLE_TIMEOUT, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=REMOTE_PIHOLE_TIMEOUT)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(limit + 1)
+            out_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, out_headers, (data if len(data) <= limit else None)
+        finally:
+            conn.close()
+
+    def _auth(self, sid: str):
+        headers = {"Accept": "application/json"}
+        if sid:
+            headers["sid"] = sid
+        status, _, body = self.pihole("GET", "/api/auth", headers, None, 65536)
+        try:
+            j = json.loads(body) if body else {}
+        except ValueError:
+            j = {}
+        return status, _session_of(j)
+
+    def guarded(self) -> bool:
+        """Pi-hole wants a session from this machine too. Every relayed request reaches Pi-hole from 127.0.0.1: a Pi-hole
+        that has no password, or lets local callers in without one (webserver.api.localAPIauth false on older v6), would
+        let anyone who reached the relay route use the box. Checked by asking, not by reading a setting whose name changed
+        between versions; the answer is kept for a minute."""
+        at, ok = self._guard
+        now = time.monotonic()
+        if now - at < REMOTE_GUARD_EVERY and at:
+            return ok
+        try:
+            status, sess = self._auth("")
+            ok = not (status == 200 and sess.get("valid") is True)
+        except TRANSPORT_ERRORS:
+            return False                     # not known: refuse, and ask again next time
+        if not ok:
+            log.warning("remote: Pi-hole lets this machine in without a password: nothing is passed on from away, and no phone "
+                        "can pair, until it asks for one (set a password; on Pi-hole v6.0-6.2 keep webserver.api.localAPIauth on)")
+        self._guard = (now, ok)
+        return ok
+
+    def session_valid(self, sid) -> bool:
+        if not isinstance(sid, str) or not sid or len(sid) > 128 or not _REMOTE_HEADER_VALUE_RE.match(sid):
+            return False
+        if not self.guarded():
+            return False
+        try:
+            status, sess = self._auth(sid)
+        except TRANSPORT_ERRORS:
+            return False
+        return status == 200 and sess.get("valid") is True
+
+    # -- the relay connection follows the phones
+    def sync_link(self) -> None:
+        if self.link is not None:
+            self.link.want(bool(self.store.phones()))
+
+    # -- at home, on REMOTE_PORT
+    def pair(self, sid, body):
+        """(status, answer) for POST /remote/v1/pair."""
+        now = time.monotonic()
+        with self.pair_lock:
+            while self.pair_tries and now - self.pair_tries[0] > 60:
+                self.pair_tries.popleft()
+            if len(self.pair_tries) >= REMOTE_PAIR_TRIES:
+                return 429, _remote_error("too_many_requests", "Too many tries; wait a minute")
+            self.pair_tries.append(now)
+        if not self.session_valid(sid):
+            return 401, _remote_error("unauthorized", "Unauthorized")
+        key = _unb64(body.get("phoneKey"), 32) if isinstance(body, dict) and body.get("v") == 1 else None
+        name = body.get("name") if isinstance(body, dict) else None
+        if key is None or (name is not None and not isinstance(name, str)):
+            return 400, _remote_error("bad_request", "Bad request")
+        try:
+            x25519(b"\x01" * 32, key)          # a key of small order could never make a handshake
+        except ValueError:
+            return 400, _remote_error("bad_request", "Bad request")
+        name = re.sub(r"[\x00-\x1f\x7f]", "", name or "").strip()[:REMOTE_NAME_MAX]
+        key_b64 = _b64(key)
+        with self.store.lock:
+            phones = [p for p in self.store.phones() if p["key"] != key_b64]
+            if len(phones) >= REMOTE_MAX_PHONES:
+                return 409, _remote_error("too_many_phones", "Ten phones can reach this box from away; remove one first")
+            phones.append({"key": key_b64, "name": name, "added": int(self.clock()), "lastUsed": 0})
+            self.store.save_phones(phones)
+        log.info("remote: a phone was paired (%d now)", len(phones))
+        self.sync_link()
+        self._mirror_wake.set()
+        if self.link is not None:
+            self.link.connected.wait(2)          # so the phone can use the route at once; the answer does not wait longer
+        return 200, {"v": 1, "boxKey": _b64(self.box_public), "route": self.route}
+
+    def remove_phone(self, key_b64=None, phone_id=None, sync: bool = True) -> bool:
+        with self.store.lock:
+            phones = self.store.phones()
+            keep = [p for p in phones if p["key"] != key_b64 and remote_phone_id(p["key"]) != phone_id]
+            if len(keep) == len(phones):
+                return False
+            self.store.save_phones(keep)
+        log.info("remote: a phone was removed (%d left)", len(keep))
+        if sync:
+            self.sync_link()
+        self._mirror_wake.set()
+        return True
+
+    def unpair(self, sid, body):
+        """(status, answer) for POST /remote/v1/unpair at home: the phone by its key (the app) or its id (the page)."""
+        if not self.session_valid(sid):
+            return 401, _remote_error("unauthorized", "Unauthorized")
+        if not isinstance(body, dict) or body.get("v") != 1:
+            return 400, _remote_error("bad_request", "Bad request")
+        key = _unb64(body.get("phoneKey"), 32)
+        pid = body.get("id") if isinstance(body.get("id"), str) and re.match(r"^[0-9a-f]{16}\Z", body.get("id")) else None
+        if key is None and pid is None:
+            return 400, _remote_error("bad_request", "Bad request")
+        self.remove_phone(_b64(key) if key else None, pid)
+        return 200, {"v": 1}
+
+    def phone_list(self, sid):
+        """(status, answer) for GET /remote/v1/phones: name, when added, when last used, and an id; never the keys."""
+        if not self.session_valid(sid):
+            return 401, _remote_error("unauthorized", "Unauthorized")
+        return 200, {"v": 1, "phones": [{"id": remote_phone_id(p["key"]), "name": p["name"], "added": p["added"],
+                                         "lastUsed": p["lastUsed"]} for p in self.store.phones()]}
+
+    # -- from away
+    def _on_frame(self, fid: bytes, frame: bytes, send) -> None:
+        """A frame from the relay (on the link's thread): handled on a thread of its own, at most REMOTE_AT_ONCE at once."""
+        if not self.at_once.acquire(blocking=False):
+            send(fid + error_frame("busy"))
+            return
+
+        def work():
+            try:
+                send(fid + self.handle_frame(frame))
+                # A phone that unpaired itself from away gets its answer first: the connection closes after it (the
+                # answer is queued ahead of the close), when that was the last phone.
+                self.sync_link()
+            except Exception:                    # never let one request end the link
+                log.exception("remote: a request failed")
+            finally:
+                self.at_once.release()
+        threading.Thread(target=work, name="sinko-remote-request", daemon=True).start()
+
+    def handle_frame(self, frame: bytes, ephemeral_secret: bytes | None = None) -> bytes:
+        """One frame from a phone -> the frame to send back. Refusals of a request the box could read go inside message 2,
+        so the phone knows the box said them; the relay could forge a clear one."""
+        if not frame or frame[0] != FRAME_NOISE:
+            return error_frame("damaged")
+        try:
+            hs = noise_respond(self.box_secret, self.box_public, frame[1:])
+        except ValueError:
+            return error_frame("damaged")
+
+        def sealed(obj):
+            return noise_frame(hs.reply(json.dumps(obj, separators=(",", ":")).encode(), ephemeral_secret))
+
+        phone_b64 = _b64(hs.phone_key)
+        phone = self.store.find(phone_b64)
+        if phone is None:
+            return sealed({"v": 1, "e": "unknown"})
+        req = parse_remote_request(hs.payload)
+        if req is None:
+            return error_frame("damaged")
+        now = self.clock()
+        eph = hs.ephemeral.hex()
+        with self.seen_lock:
+            for k in [k for k, until in self.seen.items() if until < now]:
+                del self.seen[k]
+            if abs(req["ts"] - now) > REMOTE_TIME_WINDOW or eph in self.seen:
+                return sealed({"v": 1, "e": "stale", "now": int(round(now))})
+            self.seen[eph] = now + REMOTE_REPLAY_SECONDS
+        if now - phone["lastUsed"] >= REMOTE_LAST_USED_EVERY:
+            with self.store.lock:
+                phones = self.store.phones()
+                for p in phones:
+                    if p["key"] == phone_b64:
+                        p["lastUsed"] = int(now)
+                try:
+                    self.store.save_phones(phones)
+                except OSError as err:
+                    log.warning("remote: could not note when the phone was last used: %s", err)
+        status, headers, body = self.forward(req, phone_b64, now)
+        answer = {"v": 1, "s": status, "h": headers, "b": _b64(body)}
+        out = sealed(answer)
+        if len(out) > REMOTE_MAX_FRAME:          # never reached: forward() reads no more than fits
+            return error_frame("damaged")
+        return out
+
+    def forward(self, req: dict, phone_b64: str, now: float):
+        """(status, answer headers, body) for a request a paired phone made from away."""
+        date = email.utils.formatdate(now, usegmt=True)
+
+        def json_answer(status, obj):
+            return status, {"date": date, "content-type": "application/json"}, json.dumps(obj, separators=(",", ":")).encode()
+
+        method, path = req["m"], req["p"]
+        sent = {k.lower(): v for k, v in req["h"].items()}
+        if path == "/remote/v1/unpair" and method == "POST":
+            if not self.session_valid(sent.get("sid")):
+                return json_answer(401, _remote_error("unauthorized", "Unauthorized"))
+            self.remove_phone(phone_b64, sync=False)     # the phone that asked (from the handshake), never a key in the body
+            return json_answer(200, {"v": 1})
+        if method not in REMOTE_METHODS or not remote_path_ok(path):
+            return json_answer(404, _remote_error("not_found", "Not found"))
+        if not self.guarded():
+            return json_answer(503, _remote_error("remote_unsafe", "The box needs a password before it can be reached from away"))
+        headers = {}
+        for k in REMOTE_REQUEST_HEADERS:
+            v = sent.get(k)
+            if isinstance(v, str) and v and _REMOTE_HEADER_VALUE_RE.match(v):
+                headers[k] = v
+        body = None
+        if req.get("b"):
+            body = _unb64(req["b"])
+            if body is None:
+                return json_answer(400, _remote_error("bad_request", "Bad request"))
+        # What fits in one frame: base64 makes 4 of every 3 bytes, and the envelope and the handshake add a little.
+        limit = (REMOTE_MAX_FRAME - 4096) // 4 * 3
+        try:
+            status, got, data = self.pihole(method, path, headers, body, limit)
+        except TRANSPORT_ERRORS:
+            return json_answer(502, _remote_error("bad_gateway", "The box did not answer"))
+        if data is None:
+            return json_answer(502, _remote_error("too_big", "The answer is too big to send from away"))
+        out = {k: got[k] for k in REMOTE_ANSWER_HEADERS if isinstance(got.get(k), str)}
+        out.setdefault("date", date)
+        return status, out, data
+
+    # -- the page's copy of the phones (pb-remote)
+    def mirror_once(self) -> bool:
+        """The parent page may only talk to Pi-hole (its own content security policy says so, and Pi-hole sends it), so it
+        reads the phones from the disabled group pb-remote, which only a signed-in parent can read, and asks for a removal
+        by adding a phone's id to the group's `remove`. Here: act on those ids, then make the group say what the box knows,
+        writing only when it does not (every group write makes Pi-hole reload its lists). Nothing after `sinko remove`.
+        Returns True when it wrote."""
+        with self._mirror_lock:
+            return self._mirror_locked()
+
+    def _mirror_locked(self) -> bool:
+        if os.path.exists(removed_flag()):
+            return False
+        group = self.api.group_map().get(G_REMOTE)
+        have = parse_remote_mirror(group.get("comment")) if group else None
+        for pid in (have or {}).get("remove", []):
+            self.remove_phone(phone_id=pid)
+        want = remote_mirror(self.store.phones())
+        if group is None and not want["phones"]:
+            return False
+        if group is not None and not group.get("enabled") and have is not None and same_remote_mirror(have, want):
+            return False
+        text = json.dumps(want, separators=(",", ":"))
+        if group is None:
+            self.api.add_group(G_REMOTE, text, False)
+        else:
+            self.api.put_group(G_REMOTE, text, False)
+        return True
+
+    def _mirror_run(self) -> None:
+        while not self._stopping:
+            self._mirror_wake.clear()
+            try:
+                self.mirror_once()
+            except TRANSPORT_ERRORS as err:
+                log.info("remote: could not update the page's list of phones: %s", short_text(err, 120))
+            # Looked at often only while a phone is paired: the page can ask for a removal only then.
+            self._mirror_wake.wait(REMOTE_MIRROR_EVERY if self.store.phones() else 3600)
+
+    # -- start and stop
+    def start(self) -> None:
+        self.sync_link()
+        threading.Thread(target=self._mirror_run, name="sinko-remote-mirror", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._mirror_wake.set()
+        if self.link is not None:
+            self.link.want(False)
+        try:
+            self.api.logout()
+        except TRANSPORT_ERRORS:
+            pass
+
+
+def _remote_peer_ok(address: str) -> bool:
+    """Pairing is for the home network: private, link-local and loopback addresses only."""
+    ip = parse_ip(address)
+    if ip is not None and ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip is not None and (ip.is_private or ip.is_link_local or ip.is_loopback) and not ip.is_unspecified
+
+
+class _RemoteHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "sinko-remote"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    agent = None                              # set on the server class
+
+    def log_message(self, fmt, *args):        # no addresses in the journal
+        pass
+
+    def _send(self, status: int, obj=None, extra=None) -> None:
+        data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(status)
+        # No CORS headers: only the app (native) asks here. The page reads the phones from Pi-hole (pb-remote).
+        headers = {"Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": str(len(data))}
+        headers.update(extra or {})
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if data and self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _path(self) -> str:
+        return urllib.parse.urlsplit(self.path).path
+
+    def _allowed(self) -> bool:
+        if _remote_peer_ok(self.client_address[0]):
+            return True
+        self._send(403, _remote_error("forbidden", "Only from the home network"))
+        return False
+
+    def do_GET(self):
+        if not self._allowed():
+            return
+        if self._path() != "/remote/v1/phones":
+            return self._send(404, _remote_error("not_found", "Not found"))
+        self._send(*self.agent.phone_list(self.headers.get("sid")))
+
+    def do_POST(self):
+        if not self._allowed():
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 4096:
+            self.close_connection = True
+            return self._send(413, _remote_error("too_big", "Too big"))
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else None
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            body = None
+        path = self._path()
+        if path == "/remote/v1/pair":
+            return self._send(*self.agent.pair(self.headers.get("sid"), body))
+        if path == "/remote/v1/unpair":
+            return self._send(*self.agent.unpair(self.headers.get("sid"), body))
+        self._send(404, _remote_error("not_found", "Not found"))
+
+
+class RemoteServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, agent: RemoteAgent, address, device: str | None = None):
+        self.device = device
+        handler = type("RemoteHandler", (_RemoteHandler,), {"agent": agent})
+        super().__init__(address, handler, bind_and_activate=False)
+        try:
+            if device:
+                # Only the home network's interface answers, whatever address it has now or gets later.
+                self.socket.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_BINDTODEVICE", 25), device.encode() + b"\0")
+            # socketserver's bind, not http.server's: that one looks up this machine's full name, which can wait on the network.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = "sinko", self.server_address[1]
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+
+def remote_interface():
+    """The home network's interface: Pi-hole's dns.interface, else the one of the default route. None when neither is known."""
+    value, err = ftl_try("dns.interface")
+    if err is None and value and re.match(r"^[A-Za-z0-9_.:-]{1,15}\Z", value):
+        return value
+    best = None
+    for line in SystemProbe._lines("SINKO_ROUTE_FILE", "/proc/net/route")[1:]:
+        f = line.split()
+        if len(f) >= 8 and f[1] == "00000000" and int(f[3], 16) & 0x2:
+            metric = int(f[6])
+            if best is None or metric < best[0]:
+                best = (metric, f[0])
+    return best[1] if best else None
+
+
+def remote_installed() -> bool:
+    """box.json says `remote` while the agent's unit runs (whether or not a phone is paired)."""
+    return unit_active(REMOTE_UNIT)
+
+
+def cmd_remote(args) -> int:
+    """The agent (systemd runs `sinko remote`): pairing on REMOTE_PORT of the home network, and the relay link while a
+    phone is paired. `sinko remote --phones` lists the paired phones; `--forget-all` removes them all."""
+    store = RemoteStore()
+    if args.phones or args.forget_all:
+        if args.forget_all:
+            store.save_phones([])
+            print("sinko: no phone can reach this box from away now (restart sinko-remote to close the relay connection at once)")
+            return 0
+        for p in store.phones():
+            print("%s  %-40s added %s  last used %s" % (remote_phone_id(p["key"]), p["name"] or "-",
+                  time.strftime("%Y-%m-%d", time.localtime(p["added"])) if p["added"] else "-",
+                  time.strftime("%Y-%m-%d", time.localtime(p["lastUsed"])) if p["lastUsed"] else "never"))
+        return 0
+    agent = RemoteAgent(store, relay_url=remote_relay_url())
+    bind = os.environ.get("SINKO_REMOTE_BIND")          # tests: "127.0.0.1:port", no interface
+    if bind:
+        host, _, port = bind.rpartition(":")
+        server = RemoteServer(agent, (host, int(port)))
+    else:
+        device = remote_interface()
+        if not device:
+            log.warning("remote: the home network's interface is not known: pairing answers on every interface "
+                        "(home network addresses only)")
+        server = RemoteServer(agent, ("0.0.0.0", REMOTE_PORT), device)
+    agent.start()
+    log.info("remote: ready (%d phone(s) paired)", len(store.phones()))
+
+    def stop(_sig, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        server.serve_forever(poll_interval=1)
+    finally:
+        agent.stop()
+        server.server_close()
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="sinko", description=__doc__.split("\n")[0])
     parser.add_argument("--version", action="version", version=VERSION)
@@ -6805,6 +8046,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("box-info", help="print what the page may know about this box (/pb/box.json), or write it")
     p.add_argument("--write", action="store_true", help="write it into the page folder instead of printing it")
     p.set_defaults(fn=cmd_box_info)
+    p = sub.add_parser("remote", help="the agent that lets the parent's paired phones reach this box from away (systemd runs "
+                       "it); --phones lists them, --forget-all removes them all")
+    p.add_argument("--phones", action="store_true", help="list the phones that can reach this box from away")
+    p.add_argument("--forget-all", action="store_true", help="no phone can reach this box from away any more")
+    p.set_defaults(fn=cmd_remote)
     sub.add_parser("doctor", help="check the installation").set_defaults(fn=cmd_doctor)
     sub.add_parser("remove", help="delete this add-on's Pi-hole objects (a device that also has a group of yours stays, "
                    "without this add-on's groups)",

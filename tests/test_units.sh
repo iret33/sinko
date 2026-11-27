@@ -61,6 +61,23 @@ if grep -q 'gravity.lock' "$REPO/bin/sinko"; then
 else
   echo "    NOTE: bin/sinko does not mention gravity.lock in this tree (the box engineer's change is not merged here)"
 fi
+echo "--- sinko-remote.service: the agent for reaching the box from away, restarted always, in a tight sandbox (the internet reaches it)"
+rs="$UNITS/sinko-remote.service"
+ractive() { grep -E "^$1=" "$rs" || true; }
+[[ "$(ractive ExecStart)" == "ExecStart=/usr/bin/python3 /opt/sinko/bin/sinko remote" ]] || fail "ExecStart is not 'sinko remote'"
+[[ "$(ractive Restart)" == "Restart=always" ]] || fail "the agent is not always restarted"
+grep -q '^StartLimitIntervalSec=0$' "$rs" || fail "the agent can give up restarting"
+[[ "$(ractive ConfigurationDirectory)" == "ConfigurationDirectory=sinko/remote" ]] || fail "the agent's folder (/etc/sinko/remote) is not its configuration directory"
+[[ "$(ractive ConfigurationDirectoryMode)" == "ConfigurationDirectoryMode=0700" ]] || fail "the agent's folder is not root only"
+for need in NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes \
+            ProtectKernelModules=yes ProtectControlGroups=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
+            SystemCallFilter=@system-service UMask=0077; do
+  grep -q "^$need\$" "$rs" || fail "sinko-remote.service lacks $need"
+done
+[[ "$(ractive CapabilityBoundingSet)" == "CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH" ]] || fail "the agent keeps more capabilities than binding to the home network's interface and reading Pi-hole's settings need"
+[[ "$(ractive RestrictAddressFamilies)" == "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" ]] || fail "the agent's address families changed"
+grep -q '^ReadWritePaths=' "$rs" && fail "the agent writes nothing but its own folder"
+grep -q '^WantedBy=multi-user.target$' "$rs" || fail "the agent cannot be enabled"
 echo "--- sinko-firstboot.service: only while the flag exists, before SSH and the scheduler, after the network, a clean exit is a success"
 fb="$UNITS/sinko-firstboot.service"
 grep -q '^ConditionPathExists=/var/lib/sinko/firstboot$' "$fb" || fail "the first-start unit is not guarded by the flag file"

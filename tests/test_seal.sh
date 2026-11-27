@@ -54,6 +54,8 @@ make_golden() {
   echo "1" >"$ROOT/root/.not_logged_in_yet"
   echo seed >"$ROOT/var/lib/systemd/random-seed"; echo "lease { fixed-address 192.168.1.50; }" >"$ROOT/var/lib/dhcp/dhclient.leases"
   echo "generated-password" >"$ROOT/etc/sinko/initial-password"
+  mkdir -p "$ROOT/etc/sinko/remote"; head -c 32 /dev/urandom >"$ROOT/etc/sinko/remote/box.key"; head -c 32 /dev/urandom >"$ROOT/etc/sinko/remote/route.secret"
+  echo '[{"key":"AAAA","name":"seller phone","added":1,"lastUsed":0}]' >"$ROOT/etc/sinko/remote/phones.json"
   printf '%s\n' 0123456789abcdef0123456789abcdef >"$ROOT/var/lib/sinko/install-id"
   echo '{"update": 5, "check": 6, "power": 7}' >"$ROOT/var/lib/sinko/handled.json"
   echo '{"v":1,"since":"2026-03-01","keptSince":"2026-03-01","adLists":1,"days":{}}' >"$ROOT/var/lib/sinko/savings.json"
@@ -141,7 +143,7 @@ for shown in "Sara, Omar" "pihole-FTL.db" "ssh_host_ed25519_key" "$ROOT/root/.ba
              "tls.pem" "tls_ca.crt" "config_backups" "migration_backup_v6" "gravity_old.db" "gravity_backups" "pihole-tmp.db" "two-factor secret" "application password" \
              "getty@.service.d/override.conf" "serial-getty@.service.d/override.conf" "30-wifis-dhcp.yaml" "HomeNet.nmconnection" \
              "wpa_supplicant.conf" "secret_key" "$ROOT/var/log.hdd" "Write zeros over the free space" "Lock the root password" \
-             "armbian_first_run.txt.off"; do
+             "armbian_first_run.txt.off" "$ROOT/etc/sinko/remote" "reaching the box from away"; do
   grep -qF -- "$shown" "$WORK/dry.out" || { cat "$WORK/dry.out"; fail "the plan does not show: $shown"; }
 done
 grep -q "Dry run: nothing was changed" "$WORK/dry.out" || fail "the dry run does not say it changed nothing"
@@ -193,6 +195,9 @@ grep -q 'pihole-FTL --config webserver.api.password <empty>' "$WORK/calls.log" |
 [[ ! -e "$WORK/units/pihole-FTL.service.active" ]] || fail "Pi-hole's FTL was left running"
 [[ ! -e "$ROOT/etc/pihole/pihole-FTL.db" && ! -e "$ROOT/etc/pihole/pihole-FTL.db-wal" && ! -e "$ROOT/etc/pihole/pihole-FTL.db-shm" ]] || fail "the query history is still there"
 [[ -f "$ROOT/etc/pihole/gravity.db" && -f "$ROOT/etc/pihole/pihole.toml" ]] || fail "Pi-hole's own files were removed"
+echo "    the agent's key, relay route and the phones paired with the golden unit are gone (every box makes its own); the agent stays enabled"
+[[ ! -e "$ROOT/etc/sinko/remote" ]] || fail "/etc/sinko/remote is still there: every box would share one key and route, and the seller's phone"
+[[ -e "$WORK/units/sinko-remote.service.enabled" && ! -e "$WORK/units/sinko-remote.service.active" ]] || fail "the agent must be stopped but stay enabled"
 echo "    Pi-hole's HTTPS key and certificates are gone (every box makes its own), FTL was stopped before and not started again"
 for tls in tls.pem tls.crt tls_ca.crt; do [[ ! -e "$ROOT/etc/pihole/$tls" ]] || fail "$tls is still there: every box would serve HTTPS with the golden unit's private key"; done
 echo "    the seller's old settings, older gravity databases and the temporary database are gone; the folders stay"
