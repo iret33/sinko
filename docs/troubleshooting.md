@@ -34,6 +34,26 @@ The usual causes:
 - **The device uses a random ("private") Wi-Fi address.** Turn that off for your home network on the child's device so
   it keeps the same address.
 
+## The whole home loses the internet now and then
+
+Every device at home asks the box for every address, so whatever stops the box's answers stops everybody's internet.
+
+- **Update to 3.3.2 or later** (*My box*, *Update now*). Before 3.3.2 the box restarted its address service for a moment
+  after every change of the rules: every Allow or Block, the big key, the start and end of bedtime and of every break, and
+  each time it learned a new address of a blocked app. With full block lists on a small board that took long enough for
+  pages and calls to fail on every device. 3.3.2 never restarts it for a change of the rules.
+- **The router is in the list of children's devices.** If the router hands out its own address and asks the box for every
+  device, it can appear in *Add device* as the busiest device, and once added, bedtime and **Turn internet off** reach the
+  whole home. 3.3.2 no longer offers it and says so at the top of the page when it was added; remove it under *Children's
+  devices* and add the children's own devices. Then set the router to give its devices the box's address (see *Setup help*
+  at the bottom of the page): until then the box cannot tell the devices apart.
+- **The box is short of power.** Powered from a router's USB port that cannot give enough current, the board restarts when
+  it is busy (the nightly update of the block lists, an update of Sinko), and the home has no internet until it is back.
+  Use a 5 V, 2 A (or stronger) phone charger if the light goes out or the box keeps restarting.
+- Own install: a Pi-hole that refuses one address too many lookups writes `Rate-limiting` lines to its log
+  (`/var/log/pihole/FTL.log`); `sudo sinko doctor` warns when that was the router. 3.3.2 raises Pi-hole's own limit (1000
+  lookups a minute from one address) to 10000 when you have not chosen one yourself.
+
 ## I cannot open the page
 
 - Try the address printed at the end of the install (`http://<box-ip>/`), then `http://<hostname>.local/` (works on

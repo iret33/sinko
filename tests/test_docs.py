@@ -736,5 +736,18 @@ class TheSavingsEstimatesAreTheOnesThePageUses(unittest.TestCase):
             self.assertNotRegex(text, r"\b(?!%d\b)\d+ ms\b(?=[^.]*(stop|ad|tracker))" % ms, "%s quotes another figure for the waiting" % path)
 
 
+class TheRateLimitIsDescribedWithTheProgramsNumbers(unittest.TestCase):
+    """Pi-hole's per-address limit and the one Sinko sets (bin/sinko: raise_rate_limit), as the documents quote them."""
+
+    def test_the_numbers(self):
+        self.assertEqual(constant("bin/sinko", "RATE_LIMIT_PIHOLE_COUNT"), 1000)
+        self.assertEqual(constant("bin/sinko", "RATE_LIMIT_PIHOLE_INTERVAL"), 60)
+        self.assertEqual(constant("bin/sinko", "RATE_LIMIT_COUNT"), 10000)
+        for path in ("docs/troubleshooting.md", "docs/how-it-works.md", "docs/maintainers/architecture.md"):
+            text = flat(read(path))
+            self.assertIn("10000", text, path)
+            self.assertIn("1000 ", text, path)
+
+
 if __name__ == "__main__":
     unittest.main()

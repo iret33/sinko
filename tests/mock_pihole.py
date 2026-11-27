@@ -104,6 +104,9 @@ class Store:
             {"id": 3, "hwaddr": "ip-192.168.1.30", "macVendor": "", "lastQuery": int(time.time()) - 5000,
              "numQueries": 10, "ips": [{"ip": "192.168.1.30", "name": ""}]},
         ]
+        # GET /api/network/gateway (FTL 6): the router and the box's own addresses on that network. None = an FTL that has no such
+        # call (404). No device in the table above is the router: a test that wants one adds it (router_device()).
+        self.gateway = [{"family": "inet", "interface": "eth0", "address": "192.168.1.1", "local": ["192.168.1.50"]}]
         self.writes = 0
         # Queries per client address: in the last hour, and two hours ago (must not count as recent).
         self.query_counts = {}
@@ -354,6 +357,14 @@ class Store:
         except ValueError:
             data = {}
         return data if isinstance(data, dict) else {}
+
+    def router_device(self, ago=5):
+        """Put the router (the gateway's address) in the network table, as FTL shows it when the router asks the box for every
+        device at home: the busiest entry, asked a moment ago. Returns its entry."""
+        dev = {"id": 50, "hwaddr": "aa:bb:cc:00:00:fe", "macVendor": "Huawei Technologies", "lastQuery": int(time.time()) - ago,
+               "numQueries": 90000, "ips": [{"ip": self.gateway[0]["address"], "name": "router.home"}]}
+        self.devices.append(dev)
+        return dev
 
     def edit_state(self, mutator, locked=False):
         """Read-modify-write the state like another writer would (the scheduler). Pass locked=True inside a request."""
@@ -655,6 +666,10 @@ class Handler(BaseHTTPRequestHandler):
                 max_addresses = int((query.get("max_addresses") or [3])[0])
                 return self.send(200, {"devices": [dict(d, ips=d["ips"][:max_addresses])
                                                    for d in s.devices[:max_devices]]})
+            if parts == ["network", "gateway"]:
+                if s.gateway is None:
+                    return self.send(404, {"error": {"key": "not_found", "message": "Not found", "hint": None}})
+                return self.send(200, {"gateway": s.gateway, "took": 0.001})
             if parts == ["history", "clients"]:
                 return self.history_clients(query)
             if parts == ["history"]:
@@ -668,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["queries"]:
                 return self.queries(query)
             if parts == ["action", "restartdns"] and method == "POST":
-                s.dns_restarts += 1
+                s.dns_restarts += 1                   # Sinko never does this any more (3.3.2): the tests count that it stays 0
                 return self.send(200, {"status": "success"})
             if parts == ["dns", "blocking"] and method == "GET":
                 if "blocking" in s.info_fail:
@@ -1364,6 +1379,8 @@ if __name__ == "__main__":
     ap.add_argument("--live", action="store_true", help="generate demo DNS traffic in the background")
     ap.add_argument("--open", action="store_true", help="start with no password set, like a fresh Pi-hole (the page offers to choose one)")
     ap.add_argument("--old-box", action="store_true", help="serve no /pb/box.json, like a box from before 3.0")
+    ap.add_argument("--router", action="store_true",
+                    help="the router asks the box for every device at home (its internet DNS points at the box): it is in the device table")
     ap.add_argument("--update", metavar="VERSION", default=None,
                     help="play the scheduler: a newer version (e.g. 3.4.0) is available and 'Update now' really runs")
     a = ap.parse_args()
@@ -1390,6 +1407,8 @@ if __name__ == "__main__":
                 {"latest": a.update, "notes": notes, "checked": int(time.time()) - 3 * 3600}))
     if a.old_box:
         store.box_info = None
+    if a.router:
+        store.router_device()
     if a.open:
         store.pwhash = ""
     if a.setup or a.live:

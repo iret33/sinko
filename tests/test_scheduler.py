@@ -74,6 +74,23 @@ class GoodPassTests(LoopFixture):
         self.assertEqual(self.open_sessions(), 1)
         self.sched.close()                                  # twice is fine
 
+    def test_a_rule_the_page_switched_between_two_passes_clears_the_cache_once_and_dns_is_never_restarted(self):
+        # The loop makes a Controller for every pass: what the last pass saw must reach the next one, or no change of the
+        # page's would ever be flushed.
+        flushes = []
+        with mock.patch.object(pb, "clear_dns_cache", lambda: flushes.append(1) or True):
+            self.sched.step()                                   # the first pass after a start only looks
+            self.sched.step()
+            self.assertEqual(flushes, [])
+            g = self.api.group_map()["pb-svc-tiktok"]
+            self.api.put_group(g["name"], g.get("comment") or "", True)      # the page's Block key
+            self.sched.step()
+            self.assertEqual(len(flushes), 1, "the next pass clears the cache")
+            self.sched.step()
+            self.sched.step()
+            self.assertEqual(len(flushes), 1, "once")
+        self.assertEqual(self.store.dns_restarts, 0)
+
     def test_a_pass_while_the_clock_is_not_believed_still_counts_as_alive(self):
         sched = pb.Scheduler(clock=pb.ClockGuard(uptime=lambda: 30.0, synchronized=lambda: False), maintenance=self.m)
         self.addCleanup(sched.close)

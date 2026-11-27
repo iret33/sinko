@@ -127,7 +127,7 @@ with sync_playwright() as p:
     settle(page)
     expect(pressed(page, "youtube"), "YouTube blocked with its Block key")
     expect("tile-blocked" in (page.get_attribute("[data-id=youtube]", "class") or ""), "and its row is marked blocked")
-    expect(store.dns_restarts == restarts + 1, "a rule change clears the box's DNS cache so it applies at once (%d -> %d)" % (restarts, store.dns_restarts))
+    expect(store.dns_restarts == restarts, "a rule change never restarts the box's DNS: every device at home would lose the internet meanwhile (%d -> %d)" % (restarts, store.dns_restarts))
 
     page.click("[data-act=homework]")
     settle(page)
@@ -376,6 +376,46 @@ with sync_playwright() as p:
     page.click("#confirmYes")
     settle(page)
     expect("fd00::5" in [c["client"] for c in store.clients], "confirming adds the device")
+
+    # --- the router is never a child's device: when it asks the box for every device at home it is the busiest entry the box
+    # has seen, and added as a child, bedtime and "Turn internet off" reached every device at home (3.3.2)
+    router = store.router_device()
+    page.reload()
+    page.wait_for_selector(".tile")
+    page.click("[data-act=openAdd]")
+    page.wait_for_selector("#picker .pick")
+    expect(page.locator("#picker [data-addr='AA:BB:CC:00:00:FE']").count() == 0, "the router is not offered, though it asked last and most")
+    page.click("#addForm .manual summary")
+    for typed, word in (("192.168.1.1", "router"), ("aa:bb:cc:00:00:fe", "router"), ("192.168.1.50", "box")):
+        page.fill("#manualAddr", typed)
+        page.click("[data-act=addDevice]")
+        expect(word in page.inner_text("#addErr"), "typing the %s's address (%s) is refused, with the reason: %r" % (word, typed, page.inner_text("#addErr")))
+    expect(not [c for c in store.clients if c["client"].lower() in ("192.168.1.1", "aa:bb:cc:00:00:fe", "192.168.1.50")], "and nothing was added")
+    page.keyboard.press("Escape")
+    seen = {d["id"]: d["lastQuery"] for d in store.devices}
+    for d in store.devices:
+        if d is not router:
+            d["lastQuery"] = 0                           # only the router asks: the box cannot tell the devices apart
+    page.reload()
+    page.wait_for_selector(".tile")
+    page.click("[data-act=openAdd]")
+    page.wait_for_selector("#picker .picker-empty")
+    expect("Only your router" in page.inner_text("#picker"), "an empty list says the router asks for every device: %r" % page.inner_text("#picker"))
+    page.keyboard.press("Escape")
+    for d in store.devices:
+        d["lastQuery"] = seen[d["id"]]
+    # a router added as a child before 3.3.2 is named on its row and at the top of the page, until it is removed
+    pb_api("POST", "/api/clients", {"client": "AA:BB:CC:00:00:FE", "comment": "Old tablet", "groups": pb.kid_groups(gid, catalog)})
+    page.reload()
+    page.wait_for_selector(".tile")
+    expect("This is your router" in page.inner_text("#devices"), "the router's row says what it is")
+    expect(page.is_visible("#banner") and "Your router is in the list" in page.inner_text("#banner"), "and so does the top of the page")
+    shot(page, "09b-router-as-child.png", full=True)
+    pb_api("DELETE", "/api/clients/" + api.q("AA:BB:CC:00:00:FE"))
+    page.reload()
+    page.wait_for_selector(".tile")
+    expect(not page.is_visible("#banner"), "the warning goes with the router's row")
+    store.devices.remove(router)
 
     # --- the phone's clock is wrong by two hours: timers must still follow the BOX's clock
     skew = browser.new_page(viewport={"width": 390, "height": 844})

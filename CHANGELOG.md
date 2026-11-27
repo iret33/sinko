@@ -3,6 +3,31 @@
 All notable changes to Sinko. Versions follow [Semantic Versioning](https://semver.org); the newest release is at the top.
 Boxes learn about a release from this repository's GitHub releases, whose notes are the section of this file.
 
+## [3.3.2] - 2026-11-27
+
+### Fixed
+- **The whole home's internet no longer drops for a moment when the rules change.** To make a change apply at once, the
+  box restarted its address service (Pi-hole's DNS) after every change of the rules: every Allow or Block, **Turn internet
+  off** and back on, the start and end of bedtime and of every break, and each time it learned a new address of a blocked
+  app. Until the service was back, no device at home could open anything, the parents' included; on a small board with
+  full block lists that took long enough to notice, and on some evenings it happened again and again. The box now clears
+  what it remembers without stopping (the way `pihole reloaddns` does), so a change still applies at once and the internet
+  stays on. A key pressed on the page right after another one no longer fails because the box was restarting.
+- **The router can no longer be added as a child's device.** When the router asks the box for every device at home, it
+  was the first device in **Add device**, and once added, bedtime and **Turn internet off** cut off everyone. *Add device*
+  no longer offers the router or the box itself, and refuses their addresses typed by hand. A router added before this
+  update is named on its row and at the top of the page: remove it under *Children's devices*. The setup list no longer
+  counts the router's own use of the box as proof that the router sends the devices to it, and says what to change.
+- **A busy home is no longer cut off by Pi-hole's own limit.** Pi-hole refuses every lookup from an address that asks more
+  than 1000 times a minute, for the rest of that minute: a router that asks for every device meets it on a busy evening,
+  and so does a child's device whose blocked app keeps trying. The box now allows 10000 a minute, unless you chose a limit
+  of your own.
+
+### Changed
+- *Setup help* names the router setting to change: the one for the home network (often called LAN or DHCP), not the one
+  for the internet (WAN).
+- The troubleshooting guide has a section for a home that loses the internet now and then.
+
 ## [3.3.1] - 2026-10-27
 
 ### Fixed
