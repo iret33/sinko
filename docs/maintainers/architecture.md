@@ -451,15 +451,17 @@ disables the two buttons while an update runs or is requested, and withdraws an 
 The box is the only DNS server of the home: whatever stops FTL stops the internet of every device, the parents' included.
 
 * **Never `POST /api/action/restartdns`.** It ends FTL and starts it again (`restart_ftl`), and until FTL is back no lookup
-  is answered: over 3 seconds on a fast computer with a small Pi-hole (measured on FTL 6.7), longer on an Orange Pi
-  with full block lists and a day of history to load. Up to 3.3.1 the page and the scheduler called it after every rule
-  change (every Allow or Block, the big key, every bedtime and timer edge, every look that learned something), so the whole
-  home's internet dropped again and again. The mock counts the call (`dns_restarts`, which every test expects to stay 0).
+  is answered: over 3 seconds on a fast computer with a small Pi-hole (measured on FTL 6.7), 1.8 seconds on a family's
+  Orange Pi Zero 3 (a probe asking five times a second; FTL's log shows a whole startup under the same process id). Up to
+  3.3.1 the page and the scheduler called it after every rule change (every Allow or Block, the big key, every bedtime and
+  timer edge, every look that learned something), so the whole home's internet dropped again and again; the Sinko app for
+  phones did the same after every change made in it until its fix (iret33/sinko-app#4). The mock counts the call
+  (`dns_restarts`, which every test expects to stay 0).
 * **No `SIGHUP` either** (what `pihole reloaddns` sends). 3.3.2 cleared the cache with it after every rule change (the
-  scheduler's own, the learner's, and on the pass after one the page made). FTL keeps answering through a `SIGHUP` on a fast
-  computer, but on a family's Orange Pi with 3.3.2 a probe asking the box five times a second saw it silent for 1.0 and
-  1.8 seconds around a Block and an Allow, the second on the scheduler's pass after the press (the reload a `SIGHUP` makes
-  runs in the loop that answers lookups, the way dnsmasq handles signals). It was dropped in 3.3.3, because nothing needs clearing: FTL decides a block before it
+  scheduler's own, the learner's, and on the pass after one the page made). FTL kept answering through one on a fast
+  computer (no lookup missed); on a small board it was never shown to hold lookups up: the gaps first blamed on it, on a
+  family's Orange Pi with 3.3.2, were followed two seconds later by Pi-hole's startup lookups, the fingerprint of a full
+  restart, which the Sinko app asked for. It was dropped in 3.3.3 because nothing needs clearing: FTL decides a block before it
   looks in its cache (`receive_query`: `FTL_new_query` answers a blocked name and returns before `answer_request`), and reads
   its groups and rules again after every change through its API. What the cache could still hold is an answer reached
   through another name (a CNAME into a blocked app), until it expires; a device's own cache holds such answers longer

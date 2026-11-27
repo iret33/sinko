@@ -5,12 +5,14 @@ Boxes learn about a release from this repository's GitHub releases, whose notes 
 
 ## [3.3.3] - 2026-11-27
 
-### Fixed
-- **No more short pause for every device after a change of the rules.** 3.3.2 stopped restarting the box's address service,
-  but still asked it to clear what it remembers after every change (every Allow or Block, the big key, bedtime and breaks,
-  and each address the box learned). On a small board that held up every device's lookups at home for a second or two each
-  time. The box no longer does it: a change applies at once without it, because the box decides a block before it looks at
-  what it remembers.
+### Changed
+- **The box no longer asks Pi-hole to clear its cache after a change of the rules.** 3.3.2 sent it a signal to clear what it
+  remembers after every change (every Allow or Block, the big key, bedtime and breaks, and each address the box learned).
+  Blocks never needed it: Pi-hole applies a change at once and decides a block before it looks at what it remembers.
+
+*Correction:* these notes first said that the signal held up every device's lookups for a second or two on a small board.
+The pauses measured on a box with 3.3.2 were in fact Pi-hole restarting, which the Sinko app for phones asked for after every
+change made in it, as Sinko's page did up to 3.3.1. The app's next build no longer does it.
 
 ## [3.3.2] - 2026-11-27
 

@@ -413,9 +413,10 @@ class TickTests(Base):
         self.assertIsNone(self.state()["timer"])
 
     def test_rule_changes_never_restart_or_signal_the_resolver(self):
-        # Up to 3.3.1 every rule change restarted FTL (POST /api/action/restartdns), and 3.3.2 sent it SIGHUP on the pass after
-        # one: on a small board both left every device at home without answers for a while. A change through the API applies
-        # at once by itself, so a pass that applies bedtime, the end of a timer or a change made on the page sends nothing.
+        # Up to 3.3.1 every rule change restarted FTL (POST /api/action/restartdns), which left every device at home without
+        # answers until it was back, and 3.3.2 sent it SIGHUP on the pass after one, which no block needs. A change through the
+        # API applies at once by itself, so a pass that applies bedtime, the end of a timer or a change made on the page sends
+        # nothing.
         now = dt.datetime(2026, 9, 17, 16, 0)
         with mock.patch.object(pb.os, "kill") as kill:
             self.ctl.tick(now)
