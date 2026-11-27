@@ -3,6 +3,15 @@
 All notable changes to Sinko. Versions follow [Semantic Versioning](https://semver.org); the newest release is at the top.
 Boxes learn about a release from this repository's GitHub releases, whose notes are the section of this file.
 
+## [3.3.3] - 2026-11-27
+
+### Fixed
+- **No more short pause for every device after a change of the rules.** 3.3.2 stopped restarting the box's address service,
+  but still asked it to clear what it remembers after every change (every Allow or Block, the big key, bedtime and breaks,
+  and each address the box learned). On a small board that held up every device's lookups at home for a second or two each
+  time. The box no longer does it: a change applies at once without it, because the box decides a block before it looks at
+  what it remembers.
+
 ## [3.3.2] - 2026-11-27
 
 ### Fixed

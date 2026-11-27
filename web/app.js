@@ -571,8 +571,8 @@
   }
   function q(s) { return encodeURIComponent(s); }
   // A rule change applies at once: Pi-hole reads its groups again after every change through its API, and decides a block before
-  // it looks at what it remembers. The page never restarts the box's resolver to empty that memory: a restart stops it for every
-  // device at home until it is back. The box program clears it with a signal instead, on its next pass (bin/sinko, clear_dns_cache).
+  // it looks at what it remembers. Nothing is cleared or restarted afterwards (up to 3.3.1 the page restarted the box's resolver
+  // here): on a small board that left every device at home without answers for a while (architecture.md, "A rule change never stops DNS").
   function putGroup(g, enabled) {
     return call('PUT', '/api/groups/' + q(g.name), { name: g.name, comment: g.comment || '', enabled: !!enabled })
       .then(function () { g.enabled = !!enabled; });

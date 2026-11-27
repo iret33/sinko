@@ -258,7 +258,7 @@ fewer than `MAX_RULES` (200). Pi-hole's privacy level hides names or clients: no
 A learned rule is a deny **regex** `(^|\.)<zone with dots escaped>$` in group `pb-svc-<A>` (so it blocks exactly while *A*
 is blocked), enabled, comment `pb-learned:<A> <YYYY-MM-DD>` (box time). Taking one back (`sinko learn forget NAME`) keeps
 the rule, switched off, with comment `pb-learned-no:<A> <day>`, so it is never learned again. After a look that learned
-something the DNS cache is cleared once (see *Clearing the DNS cache*). `setup` and the self-heal leave both kinds alone; `remove` deletes both; backup and
+something nothing else happens: the rule applies at once (see *A rule change never stops DNS*). `setup` and the self-heal leave both kinds alone; `remove` deletes both; backup and
 restore carry them like any rule. Nothing about it is sent anywhere.
 
 The page reads the rules with the rest of its model (`GET /api/domains`, `PBCore.learnedRules`; `tests/fixtures/learned-rule-cases.json`
@@ -446,24 +446,25 @@ and the state cleared. The page warns that the children's internet stops while t
 while an update runs is dropped** (marker stored as handled, cleared, logged), never held and never fired later; the page
 disables the two buttons while an update runs or is requested, and withdraws an unanswered request.
 
-## Clearing the DNS cache, and what must never stop DNS
+## A rule change never stops DNS
 
 The box is the only DNS server of the home: whatever stops FTL stops the internet of every device, the parents' included.
 
 * **Never `POST /api/action/restartdns`.** It ends FTL and starts it again (`restart_ftl`), and until FTL is back no lookup
-  is answered: over 3 seconds on a fast computer with a small Pi-hole (measured on FTL 6.7), much longer on an Orange Pi
+  is answered: over 3 seconds on a fast computer with a small Pi-hole (measured on FTL 6.7), longer on an Orange Pi
   with full block lists and a day of history to load. Up to 3.3.1 the page and the scheduler called it after every rule
   change (every Allow or Block, the big key, every bedtime and timer edge, every look that learned something), so the whole
-  home's internet dropped again and again. `tests/test_maintenance.py` fails if the call comes back in `bin/sinko` or
-  `web/app.js`, and the mock counts it (`dns_restarts`, which every test expects to stay 0).
-* **The cache is cleared with `SIGHUP`** (`clear_dns_cache`, what `pihole reloaddns` sends): FTL empties its cache and reads
-  its lists and groups again while it keeps answering. Only root can send it, so only the scheduler does: after its own rule
-  changes (`Controller.apply`, the learner) and on the first pass after somebody else switched one, the page, the app or
-  Pi-hole's own pages (`rule_switches`: `pb-offline` and every `pb-svc-*` enabled flag, compared from pass to pass; the first
-  pass after a start only looks). FTL's process comes from `/run/pihole-FTL.pid`, believed only when `/proc/<pid>/comm` is
-  `pihole-FTL`, else from `/proc` (the FTL whose parent is not FTL: it forks a helper for every TCP connection). Not found
-  or not allowed: nothing is sent, and the rule change stands. A block does not wait for it: FTL decides a block before it
-  looks in its cache and reads its groups again after every change through its API.
+  home's internet dropped again and again. The mock counts the call (`dns_restarts`, which every test expects to stay 0).
+* **No `SIGHUP` either** (what `pihole reloaddns` sends). 3.3.2 cleared the cache with it after every rule change (the
+  scheduler's own, the learner's, and on the pass after one the page made). FTL keeps answering through a `SIGHUP` on a fast
+  computer, but on a family's Orange Pi with 3.3.2 a probe asking the box five times a second saw it silent for 1.0 and
+  1.8 seconds around a Block and an Allow, the second on the scheduler's pass after the press (the reload a `SIGHUP` makes
+  runs in the loop that answers lookups, the way dnsmasq handles signals). It was dropped in 3.3.3, because nothing needs clearing: FTL decides a block before it
+  looks in its cache (`receive_query`: `FTL_new_query` answers a blocked name and returns before `answer_request`), and reads
+  its groups and rules again after every change through its API. What the cache could still hold is an answer reached
+  through another name (a CNAME into a blocked app), until it expires; a device's own cache holds such answers longer
+  anyway. `tests/test_maintenance.py` fails if `restartdns`, `SIGHUP` or `reloaddns` comes back in `bin/sinko` (or
+  `restartdns` in `web/app.js`), and the tick, learner and loop tests fail on any signal sent.
 * **Pi-hole's per-address limit** (`dns.rateLimit`, 1000 lookups in 60 s by default) refuses everything from an address past
   it until the minute ends. A router that asks for every device (its internet DNS set to the box) and a device whose
   blocked app retries without end both meet it. `sinko configure` (every install, update, first start of a ready-made box

@@ -83,7 +83,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "3.3.2"
+VERSION = "3.3.3"
 
 APP_DIR = os.environ.get("SINKO_APP_DIR", "/opt/sinko")
 LISTS_DIR = os.path.join(APP_DIR, "lists")
@@ -198,13 +198,6 @@ def list_address(sid: str, base: str) -> str:
     if base.startswith(("http://", "https://", "file://")):
         return "%s/%s.txt" % (base, sid)
     return "file://" + os.path.join(os.path.abspath(base), sid + ".txt")
-
-
-def rule_switches(groups: dict) -> tuple:
-    """The switches that decide what a child's device can reach right now, by group name: internet off (pb-offline) and
-    every app's block (pb-svc-*). The scheduler compares them from pass to pass to see a change somebody else made."""
-    return tuple(sorted((name, bool(g.get("enabled"))) for name, g in groups.items()
-                        if name == G_OFFLINE or name.startswith(SVC_PREFIX)))
 
 
 def kid_groups(group_ids: dict, catalog: dict) -> list:
@@ -891,61 +884,6 @@ def ftl_set_config(key: str, value: str) -> None:
                    check=True, capture_output=True, text=True, timeout=30)
 
 
-FTL_PID_FILE = "/run/pihole-FTL.pid"     # FTL writes its process id here (in FTL 6.x it is no longer a setting)
-FTL_COMM = "pihole-FTL"                  # its name in /proc/<pid>/comm; the helpers it forks carry the same name
-
-
-def ftl_pid(pid_file: str = FTL_PID_FILE, proc: str = "/proc"):
-    """The process id of Pi-hole's FTL, or None. The pid file is believed only when /proc says that process is FTL (a file
-    left from before a restart can name any process by now); without it, /proc is searched for an FTL whose parent is not
-    FTL (FTL forks a helper for every TCP connection, and those carry its name too)."""
-    def status(pid):
-        try:
-            with open(os.path.join(proc, str(pid), "comm")) as fh:
-                if fh.read().strip() != FTL_COMM:
-                    return None
-            with open(os.path.join(proc, str(pid), "status")) as fh:
-                for line in fh:
-                    if line.startswith("PPid:"):
-                        return int(line.split()[1])
-        except (OSError, ValueError, IndexError):
-            return None
-        return None
-    try:
-        with open(pid_file) as fh:
-            pid = int(fh.read().strip())
-        if pid > 1 and status(pid) is not None:
-            return pid
-    except (OSError, ValueError):
-        pass
-    try:
-        found = {int(n): status(n) for n in os.listdir(proc) if n.isdigit()}
-    except OSError:
-        return None
-    ftl = {pid: parent for pid, parent in found.items() if parent is not None}
-    main = sorted(pid for pid, parent in ftl.items() if parent not in ftl)
-    return main[0] if main else None
-
-
-def clear_dns_cache(pid_of=ftl_pid, send=os.kill) -> bool:
-    """Empty FTL's DNS cache while it keeps answering: SIGHUP, which is what `pihole reloaddns` sends. FTL then also reads its
-    lists and groups again (docs.pi-hole.net/ftldns/signals). False when FTL was not found or could not be signalled.
-
-    Never POST /api/action/restartdns for this: that ends FTL and starts it again (restart_ftl in FTL's source), and until it
-    is back no device at home gets an answer to anything. Measured on a real Pi-hole 6.7: over 3 seconds without a single
-    answer on a fast computer; longer on a small board with full block lists. Up to 3.3.1 every rule change did that, so the
-    whole home's internet dropped for a moment at bedtime, at the end of a break, after every Allow or Block, and whenever the
-    box learned a new address."""
-    pid = pid_of()
-    if pid is None:
-        return False
-    try:
-        send(pid, signal.SIGHUP)
-    except OSError:
-        return False
-    return True
-
-
 def parse_cli_array(text: str) -> list:
     """Parse `pihole-FTL --config <array>` output: [ a b, c d ] (unquoted)."""
     text = text.strip()
@@ -1060,7 +998,6 @@ class Api:
         self.base = (base or discover_base_url()).rstrip("/")
         self._password = password
         self.sid = None
-        self.cache_flusher = clear_dns_cache     # tests replace it: no test may ever signal a real process
         self._ctx = ssl.create_default_context()
         # Local self-signed certificate: we only ever talk to 127.0.0.1.
         self._ctx.check_hostname = False
@@ -1177,19 +1114,6 @@ class Api:
 
     def delete_group(self, name):
         self.request("DELETE", "/api/groups/" + self.q(name))
-
-    def flush_dns(self):
-        """Clear the box's DNS cache so a changed rule applies at once, without ever stopping DNS (clear_dns_cache).
-
-        FTL decides a block before it looks in its cache, so a blocked name is blocked at once anyway; what the cache can
-        still hold is an answer reached through another name (a CNAME into a blocked app). Best effort: a failure here must
-        never stop a rule change that already happened.
-        """
-        try:
-            if not self.cache_flusher():
-                log.debug("Pi-hole's FTL was not found: its DNS cache was not cleared")
-        except Exception as e:                        # noqa: BLE001
-            log.warning("could not clear the DNS cache: %s", e)
 
     def put_client(self, client, comment, groups):
         self.request("PUT", "/api/clients/" + self.q(client),
@@ -2486,15 +2410,12 @@ class ClockGuard:
 
 
 class Controller:
-    def __init__(self, api: Api, catalog: dict, base: str | None = None, clock_trusted=None, switches=None):
+    def __init__(self, api: Api, catalog: dict, base: str | None = None, clock_trusted=None):
         self.api = api
         self.catalog = catalog
         self.base = base or lists_base()
         self.clock_trusted = clock_trusted         # a callable; None = always believe the clock
         self._pending_kids = []
-        # rule_switches() as the last pass saw or left them (None: not looked yet). The scheduler makes a Controller for every
-        # pass and hands this on from one to the next (Scheduler.switches).
-        self.switches = switches
 
     # ----- setup -----
     def setup(self, run_gravity=True, legacy=True) -> None:
@@ -2758,9 +2679,11 @@ class Controller:
         self.api.put_group(G_STATE, json.dumps(state, separators=(",", ":")), False)
 
     def apply(self, blocked: dict, offline: bool, groups: dict) -> None:
-        """Switch the groups to these rules. `groups` is kept in step with what was written, so that the pass knows the switches
-        it leaves behind (rule_switches) and does not take its own change for somebody else's at the next pass."""
-        changed = False
+        """Switch the groups to these rules; `groups` is kept in step with what was written.
+
+        A change through Pi-hole's API applies at once: FTL reads its groups again after every change and decides a block
+        before it looks in its cache. Nothing is cleared or restarted afterwards: see architecture.md, "A rule change never
+        stops DNS"."""
         for s in self.catalog["services"]:
             name = svc_group(s["id"])
             want = bool(blocked.get(s["id"], False))
@@ -2768,14 +2691,10 @@ class Controller:
             if g is not None and bool(g["enabled"]) != want:
                 self.api.put_group(name, g.get("comment") or "", want)
                 g["enabled"] = want
-                changed = True
         g = groups[G_OFFLINE]
         if bool(g["enabled"]) != offline:
             self.api.put_group(G_OFFLINE, g.get("comment") or "", offline)
             g["enabled"] = offline
-            changed = True
-        if changed:
-            self.api.flush_dns()                      # timers and bedtime must take effect at once too
 
     def tick(self, now: dt.datetime | None = None) -> list:
         """One scheduler pass. Returns a list of human-readable actions taken."""
@@ -2784,12 +2703,6 @@ class Controller:
         now = now or dt.datetime.now()
         epoch = now.timestamp()
         state, blocked, offline, groups = self.read_state()
-        switches = rule_switches(groups)
-        if self.switches is not None and switches != self.switches:
-            # The page (or the app, or Pi-hole's own pages) switched an app or the internet since the last pass. The page
-            # cannot clear the box's DNS cache without stopping DNS for the whole home, so the scheduler does it for it.
-            self.api.flush_dns()
-        self.switches = switches
         actions = []
         changed = False
         window = in_schedule(state["schedule"], now)
@@ -2835,7 +2748,6 @@ class Controller:
                 fresh["timer"] = state["timer"]
             fresh["scheduleActive"] = state["scheduleActive"]
             self.write_state(fresh)
-        self.switches = rule_switches(groups)      # this pass's own changes were flushed by apply: not again next pass
         for a in actions:
             log.info(a)
         return actions
@@ -3581,8 +3493,6 @@ class Learner:
             total += 1
             today[sid] = today.get(sid, 0) + 1
             actions.append("learned a new address of %s: %s (the app was being stopped on %s)" % (sid, z, ip))
-        if any(a.startswith("learned") for a in actions):
-            api.flush_dns()                    # an answer the box already holds for the name must not outlive the rule
         return actions
 
 
@@ -5384,7 +5294,6 @@ class Scheduler:
         self.mono = monotonic
         self.api = None
         self.catalog = None
-        self.switches = None               # Controller.switches, carried from one pass to the next
         self.backoff = 5
         self.ticks = 0
         self._next_repair = 0.0
@@ -5418,12 +5327,7 @@ class Scheduler:
                 self.api.login()
             if self.catalog is None:
                 self.catalog = self._load_catalog()
-            ctl = Controller(self.api, self.catalog, clock_trusted=self.clock.trusted)
-            ctl.switches = self.switches
-            try:
-                ctl.tick()
-            finally:
-                self.switches = ctl.switches           # so the next pass sees a switch the page changed in between
+            Controller(self.api, self.catalog, clock_trusted=self.clock.trusted).tick()
             ok = True
         except Exception as err:
             self._failed(err)

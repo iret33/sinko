@@ -23,7 +23,6 @@ class Base(unittest.TestCase):
         self.httpd, self.store = mock_pihole.serve()
         self.api = pb.Api("http://127.0.0.1:%d" % self.httpd.server_port, password=mock_pihole.PASSWORD)
         self.api.login()
-        self.api.cache_flusher = lambda: True          # never a signal to a real process from a test
         self.catalog = pb.load_catalog(LISTS)
         self.ctl = pb.Controller(self.api, self.catalog, "https://lists.example/l")
 
@@ -413,51 +412,25 @@ class TickTests(Base):
         self.assertFalse(self.enabled("pb-svc-tiktok"))
         self.assertIsNone(self.state()["timer"])
 
-    def count_flushes(self):
-        flushes = []
-        self.api.cache_flusher = lambda: flushes.append(1) or True
-        return flushes
-
-    def test_rule_changes_clear_the_dns_cache_once_and_only_when_something_changed(self):
+    def test_rule_changes_never_restart_or_signal_the_resolver(self):
+        # Up to 3.3.1 every rule change restarted FTL (POST /api/action/restartdns), and 3.3.2 sent it SIGHUP on the pass after
+        # one: on a small board both left every device at home without answers for a while. A change through the API applies
+        # at once by itself, so a pass that applies bedtime, the end of a timer or a change made on the page sends nothing.
         now = dt.datetime(2026, 9, 17, 16, 0)
-        flushes = self.count_flushes()
-        self.set_state(timer={"mode": "free", "until": now.timestamp() - 1,
-                              "snapshot": {"services": {"youtube": True}, "offline": False}})
-        self.ctl.tick(now)
-        self.assertEqual(len(flushes), 1, "a restored rule set empties the resolver's cache, once")
-        self.ctl.tick(now)                                        # nothing to do now
-        self.assertEqual(len(flushes), 1, "and an idle pass does not touch the resolver, nor flushes the pass's own change again")
-        self.assertEqual(self.store.dns_restarts, 0, "and DNS is never restarted for it: every device at home would wait meanwhile")
-
-    def test_a_rule_switched_by_the_page_clears_the_cache_on_the_next_pass_once(self):
-        now = dt.datetime(2026, 9, 17, 16, 0)
-        flushes = self.count_flushes()
-        self.ctl.tick(now)
-        self.assertEqual(flushes, [], "the first pass after a start only looks")
-        for name in ("pb-svc-tiktok", "pb-offline"):              # the page's Block key, then its big key
-            g = self.group(name)
-            self.api.put_group(name, g.get("comment") or "", True)
+        with mock.patch.object(pb.os, "kill") as kill:
             self.ctl.tick(now)
-            self.assertEqual(len(flushes), 1, "the pass after a change made elsewhere clears the cache: %s" % name)
+            self.set_state(timer={"mode": "free", "until": now.timestamp() - 1,
+                                  "snapshot": {"services": {"youtube": True}, "offline": False}})
             self.ctl.tick(now)
-            self.assertEqual(len(flushes), 1, "once: %s" % name)
-            flushes.clear()
-        g = self.group("pb-state")                                # bedtime times edited: no rule switched, nothing to clear
-        self.api.put_group("pb-state", g["comment"].replace('"start":"21:00"', '"start":"21:30"'), False)
-        self.ctl.tick(now)
-        self.assertEqual(flushes, [])
-        self.assertEqual(self.store.dns_restarts, 0)
-
-    def test_a_failed_cache_flush_never_undoes_the_rule_change(self):
-        now = dt.datetime(2026, 9, 17, 16, 0)
-
-        def flusher():
-            raise RuntimeError("the resolver did not answer")
-        self.api.cache_flusher = flusher
-        self.set_state(timer={"mode": "free", "until": now.timestamp() - 1,
-                              "snapshot": {"services": {"youtube": True}, "offline": False}})
-        self.ctl.tick(now)
-        self.assertTrue(self.enabled("pb-svc-youtube"))
+            self.assertTrue(self.enabled("pb-svc-youtube"))
+            g = self.group("pb-svc-tiktok")
+            self.api.put_group("pb-svc-tiktok", g.get("comment") or "", True)     # what the page's Block key does
+            self.ctl.tick(now)
+            self.set_state(schedule={"enabled": True, "start": "15:00", "end": "17:00", "days": [0, 1, 2, 3, 4, 5, 6]})
+            self.ctl.tick(now)
+            self.assertTrue(self.enabled("pb-offline"), "bedtime started")
+        self.assertEqual(kill.call_args_list, [], "no signal to any process")
+        self.assertEqual(self.store.dns_restarts, 0, "and no restart")
 
     def test_block_timer_restores_previous_not_everything(self):
         now = dt.datetime(2026, 9, 17, 16, 0)
