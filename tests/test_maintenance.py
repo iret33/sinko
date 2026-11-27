@@ -2532,8 +2532,8 @@ class ClockHoldTests(Fixture):
 
 
 class NothingStopsDnsTests(unittest.TestCase):
-    """A rule change never restarts Pi-hole (3.3.2) nor signals it (3.3.3): on a small board either one left every device at
-    home without answers for a while (architecture.md, "A rule change never stops DNS")."""
+    """A rule change never restarts Pi-hole (3.3.2): until it is back, every device at home goes without answers. Nor does it
+    signal it (3.3.3): no block needs that (architecture.md, "A rule change never stops DNS")."""
 
     def test_neither_the_program_nor_the_page_asks_for_a_restart_or_sends_a_signal(self):
         with open(os.path.join(ROOT, "bin", "sinko")) as fh:

@@ -41,8 +41,10 @@ Every device at home asks the box for every address, so whatever stops the box's
 - **Update to 3.3.3 or later** (*My box*, *Update now*). Before 3.3.2 the box restarted its address service for a moment
   after every change of the rules: every Allow or Block, the big key, the start and end of bedtime and of every break, and
   each time it learned a new address of a blocked app. With full block lists on a small board that took long enough for
-  pages and calls to fail on every device. 3.3.2 stopped the restart but still asked the service to reload, which on a small
-  board held up every device's lookups for a second or two after each change; 3.3.3 does neither.
+  pages and calls to fail on every device. 3.3.2 and later never restart it for a change of the rules.
+- **Changes made in the Sinko app for phones.** Builds of the app without its fix of 27 November 2026 restarted the box's
+  address service after every change made in the app, as the page did before 3.3.2: about two seconds without answers for
+  every device each time. Install a newer build of the app.
 - **The router is in the list of children's devices.** If the router hands out its own address and asks the box for every
   device, it can appear in *Add device* as the busiest device, and once added, bedtime and **Turn internet off** reach the
   whole home. 3.3.2 no longer offers it and says so at the top of the page when it was added; remove it under *Children's
