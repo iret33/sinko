@@ -721,7 +721,8 @@ class PageAndSchedulerTests(unittest.TestCase):
         box = Box(self, counter=True)
         path = os.path.join(box.webroot, "pb", "box.json")
         info = box.box_json()
-        self.assertEqual(sorted(info), ["api", "at", "boxId", "counter", "hostname", "ip", "mdns", "tz", "utcOffset", "v", "version"])
+        self.assertEqual(sorted(info), ["api", "at", "boxId", "counter", "hostname", "ip", "mdns", "remote", "tz", "utcOffset", "v", "version"])
+        self.assertIsNone(info["remote"], "no reach-from-away agent runs here, so box.json says so")
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644, "readable by the web server and everybody on the network")
         self.assertEqual((info["v"], info["api"], info["version"], info["hostname"], info["ip"], info["tz"], info["counter"], info["mdns"]),
                          (1, 1, VERSION, "sinko", BOX_IP, "Asia/Bahrain", True, True))
@@ -732,7 +733,7 @@ class PageAndSchedulerTests(unittest.TestCase):
         page = self.open(box, host="sinko.local")        # opened by the name the quick-start card gives, which a router cannot use
         self.assertEqual(page.evaluate("raw => PBBox.pure.parseBoxInfo(raw)", info),
                          {"api": 1, "version": VERSION, "boxId": info["boxId"], "hostname": "sinko", "ip": BOX_IP, "tz": "Asia/Bahrain",
-                          "utcOffset": info["utcOffset"], "counter": True, "mdns": True, "at": info["at"]},
+                          "utcOffset": info["utcOffset"], "counter": True, "mdns": True, "remotePort": 0, "at": info["at"]},
                          "the page keeps every field of what the writer wrote")
         help_text = clean(page.evaluate("() => document.getElementById('helpBody').textContent"))
         self.assertEqual(help_text, T("en", "helpBody", ip=BOX_IP), "the router help gives the number from box.json")
