@@ -47,6 +47,9 @@
 #                      not announce the box to the Sinko app (Bonjour, _sinko._tcp)
 #   SINKO_OS_UPDATES      0 = do not set up automatic Debian security updates (never a restart; left alone when
 #                      unattended-upgrades is already installed)
+#   SINKO_REMOTE          0 = do not install the agent that lets the parent's paired phones reach the box from away
+#                      (sinko-remote.service; nothing leaves the home network until a phone is paired: docs/privacy.md)
+#   SINKO_RELAY           the relay the agent connects to (default Sinko's own, wss://relay.sayedho.me); wss:// only
 #   SINKO_NONINTERACTIVE  1 = never prompt
 #
 # Exit status: 0 = done, 1 = failed (the log says why), 75 = not enough free disk space (nothing was changed: "sinko update"
@@ -149,6 +152,7 @@ main() {
   ok "Pi-hole is set up"
   install_services
   install_local_name
+  install_remote            # before box.json: it says `remote` while the agent runs
   advertise_box             # after the scheduler proved itself: a failed update does not announce its version
   install_os_updates
   install_time_sync
@@ -298,7 +302,7 @@ need_internet() {
 
 # ------------------------------------------------------------------ settings
 # What can be saved in /etc/sinko/config (and be overridden by an environment variable of the same name).
-SETTING_KEYS="HOSTNAME LISTS_BASE REPO REPO_SLUG REF IP RELEASE_BASE RELEASE_API TELEMETRY TELEMETRY_URL MDNS OS_UPDATES"
+SETTING_KEYS="HOSTNAME LISTS_BASE REPO REPO_SLUG REF IP RELEASE_BASE RELEASE_API TELEMETRY TELEMETRY_URL MDNS OS_UPDATES REMOTE RELAY"
 declare -A ENVV=() SAVED=() LEGACY=()   # environment, /etc/sinko/config, /etc/pihole-bahrain/config
 
 # Reads the KEY=value lines of a settings file (shell syntax, as write_settings writes it) into the associative array
@@ -464,13 +468,17 @@ load_settings() {
     v="$(saved_value TELEMETRY || true)"
     if [[ "$v" == 1 || "$v" == 0 ]]; then SINKO_TELEMETRY="$v"; else SINKO_TELEMETRY=""; fi
   fi
-  # Two switches that default to on and, once turned off, stay off through updates.
-  for k in MDNS OS_UPDATES; do
+  # Three switches that default to on and, once turned off, stay off through updates.
+  for k in MDNS OS_UPDATES REMOTE; do
     v="$(env_value "$k" || saved_value "$k" || true)"
     [[ -n "$v" ]] || v=1
     [[ "$v" == 1 || "$v" == 0 ]] || die "SINKO_$k must be 1 or 0."
     printf -v "SINKO_$k" '%s' "$v"
   done
+  # Where the relay is. Empty = the program's built-in address; only kept or given, and only a wss:// address.
+  SINKO_RELAY="$(env_value RELAY || saved_value RELAY || true)"
+  [[ -z "$SINKO_RELAY" || "$SINKO_RELAY" =~ ^wss://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] \
+    || die "SINKO_RELAY '$SINKO_RELAY' must be a wss:// address (a host name, nothing after it)"
   # Where the counter lives. Empty = the CLI's built-in address; never invented here, only kept or given.
   SINKO_TELEMETRY_URL="$(env_value TELEMETRY_URL || saved_value TELEMETRY_URL || true)"
   [[ -z "$SINKO_TELEMETRY_URL" ]] || secure_address_ok "$SINKO_TELEMETRY_URL" \
@@ -1035,6 +1043,8 @@ write_settings() {
     if [[ -n "$SINKO_TELEMETRY_URL" ]]; then printf 'SINKO_TELEMETRY_URL=%q\n' "$SINKO_TELEMETRY_URL"; fi
     printf 'SINKO_MDNS=%q\n' "$SINKO_MDNS"
     printf 'SINKO_OS_UPDATES=%q\n' "$SINKO_OS_UPDATES"
+    printf 'SINKO_REMOTE=%q\n' "$SINKO_REMOTE"
+    if [[ -n "$SINKO_RELAY" ]]; then printf 'SINKO_RELAY=%q\n' "$SINKO_RELAY"; fi
   } >"$tmp"
   chmod 644 "$tmp"
   mv "$tmp" "$CONF_FILE"
@@ -1279,6 +1289,37 @@ install_local_name() {
     ok "Installed avahi-daemon"
   else
     warn "Could not install avahi-daemon (no internet?). The page is still reachable by its address; run the installer again later."
+  fi
+}
+
+# Reaching the box from away (docs/privacy.md, architecture.md "Reaching the box from away"): the agent pairs the parent's
+# phones on the home network and, only while one is paired, keeps a connection to Sinko's relay, through which those phones'
+# requests arrive encrypted end to end. An update restarts it and keeps its folder (/etc/sinko/remote: the box's key and the
+# paired phones). SINKO_REMOTE=0 stops and removes the unit (the folder stays, so switching it on again needs no new pairing).
+# Not allowed to fail the installation.
+install_remote() {
+  step "Reach from away"
+  local unit="$UNIT_DIR/sinko-remote.service" v
+  if [[ "$SINKO_REMOTE" != 1 ]]; then
+    systemctl disable --now sinko-remote.service >/dev/null 2>&1 || true
+    if [[ -e "$unit" ]]; then rm -f "$unit"; systemctl daemon-reload >/dev/null 2>&1 || true; fi
+    ok "Skipped (SINKO_REMOTE=0): phones cannot reach this box from away"
+    return 0
+  fi
+  put 644 "$SRC/systemd/sinko-remote.service" "$unit"
+  sync
+  systemctl daemon-reload
+  systemctl enable --quiet sinko-remote.service || warn "sinko-remote.service could not be switched on for the next start."
+  if systemctl restart sinko-remote.service; then
+    ok "Ready: the Sinko app can pair a phone at home, under My box"
+  else
+    warn "sinko-remote.service did not start (sudo journalctl -u sinko-remote). Everything else works."
+  fi
+  # Everything that comes from away reaches Pi-hole from this box itself. Pi-hole 6.0 to 6.2 can let programs on the box use it
+  # without a password (webserver.api.localAPIauth): it must stay on (the default). The agent checks Pi-hole's behaviour itself
+  # and passes nothing on while a password is not needed; this only says why.
+  if v="$(pihole-FTL --config webserver.api.localAPIauth 2>/dev/null)" && [[ "$v" == false ]]; then
+    warn "Pi-hole lets programs on this box in without a password (webserver.api.localAPIauth is false), so the box cannot be reached from away until it is switched back on: sudo pihole-FTL --config webserver.api.localAPIauth true"
   fi
 }
 

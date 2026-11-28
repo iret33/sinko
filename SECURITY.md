@@ -15,9 +15,14 @@ We will agree a fix and a disclosure date with you, and credit you in the releas
 
 * The parent page (`web/`), the scheduler and CLI (`bin/sinko`), the installer, updater and image tools
   (`install.sh`, `tools/`), the release assets, and the optional counter service (`telemetry/`).
+* Reaching the box from away: the box's agent (`sinko remote`, `sinko-remote.service`) and Sinko's relay
+  (`relay.sayedho.me`, whose code is in the Sinko app's repository, `relay/`).
 * Anything that lets a **child's device** (a non-admin on the home network) switch the rules off, read the parent
   password, run code on the box, or change what an update installs.
-* Anything that lets a stranger **on the internet** reach the box, or lets a release or update be tampered with.
+* Anything that lets a stranger **on the internet** reach the box, or lets a release or update be tampered with. That
+  includes the agent: anything that gets a request past it without the key of a phone the parent paired at home, plays an
+  old request again, reads or changes what passes through the relay, or reaches more of the box than Pi-hole's API and the
+  page's files.
 
 ## What is not a vulnerability
 
@@ -34,6 +39,15 @@ who is asked for a password the first time they open the page knows that someone
 
 A ready-made box also has **no login of any kind** (root is locked, SSH passwords are off, there is no key and no
 support account), so there is no remote support and no back door; the seller and the project cannot connect to it.
+That stays true with *Reach from away*: only the phones the parent pairs at home, signed in, get through, each request
+is encrypted end to end between that phone and the box, and still needs the parent's session for Pi-hole. The relay
+passes bytes it cannot read; it cannot send anything of its own that the box would accept, and holds no key. A sealed
+image carries no agent key, relay route or paired phone: every box makes its own at its first start.
+
+Pairing happens over plain http on the home network, like signing in to the page: someone on the home network at that
+moment could put their own key in its place. That is no worse than the password, which crosses the same network. Once paired,
+keys are fixed. Pi-hole counts sign-in attempts per address, and everything from away reaches it from the box itself, so
+wrong passwords typed from away (only a paired phone can send any) slow down every sign-in from away for a while.
 
 When the installer has to give Pi-hole a password and Pi-hole already has one (an existing Pi-hole, or a second run with
 `SINKO_PASSWORD`), it uses Pi-hole's own `pihole setpassword`, which takes the password as an argument: for a moment it is

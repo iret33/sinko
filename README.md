@@ -149,7 +149,7 @@ timers or bedtime. There is an option to update automatically at night. Details 
 ## Privacy, plainly
 
 Sinko keeps your children's names and devices, your rules and your settings on the box, and never sends them to the project
-or to anyone else. There is no account and no tracking. Three things you should know:
+or to anyone else. There is no account and no tracking. Four things you should know:
 
 - Like every DNS filter, Pi-hole passes on the **names of sites it cannot answer itself** to an upstream DNS service
   (Cloudflare for Families, by default, on a box Sinko sets up). It sees those names and your home's internet address. The
@@ -160,6 +160,9 @@ or to anyone else. There is no account and no tracking. Three things you should 
   two choices on the [terms of use](docs/terms.md) the page shows at first set-up, where it starts switched on; it sends a
   random number, the version and the kind of board, and nothing else. Switching it off (there, or any time in **My box**)
   makes the box ask the counter to forget it.
+- **Reaching the box from away** with the Sinko app is off until you pair a phone at home. Then the box keeps a connection
+  to the project's relay, which passes that phone's messages to the box **encrypted end to end**: it sees your home's and
+  the phone's internet addresses and how much passes, never what. *My box*, *Reach from away* lists and removes phones.
 
 The whole statement, in English and Arabic, with exactly what is sent and when: [`docs/privacy.md`](docs/privacy.md).
 

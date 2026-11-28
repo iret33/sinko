@@ -1361,6 +1361,36 @@ def seed_ledger(store, now=None, seed=3):
     return json.loads(text)
 
 
+def start_remote_agent(store, pihole_port, relay="", agent_port=8790):
+    """The box's own agent for reaching it from away (bin/sinko's RemoteAgent), with its keys in a temporary folder, talking to this
+    mock as its Pi-hole; box.json then says `remote`. Returns the agent."""
+    import importlib.machinery
+    import importlib.util
+    import tempfile
+    here = os.path.dirname(os.path.abspath(__file__))
+    loader = importlib.machinery.SourceFileLoader("pb_remote", os.path.join(here, "..", "bin", "sinko"))
+    spec = importlib.util.spec_from_loader("pb_remote", loader)
+    pb = importlib.util.module_from_spec(spec)
+    loader.exec_module(pb)
+    folder = tempfile.mkdtemp(prefix="sinko-remote-")
+    agent = pb.RemoteAgent(pb.RemoteStore(os.path.join(folder, "remote")), base_url="http://127.0.0.1:%d" % pihole_port,
+                           relay_url=pb.remote_relay_url({"SINKO_RELAY": relay}) if relay else None, password=PASSWORD)
+    server = pb.RemoteServer(agent, ("127.0.0.1", agent_port))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    agent.start()
+    stop = agent.stop
+
+    def stop_all():
+        stop()
+        server.shutdown()
+        server.server_close()
+    agent.stop = stop_all
+    if store.box_info is not None:
+        store.box_info["remote"] = {"v": 1, "port": server.server_address[1]}
+    print("box agent (reach from away) on http://127.0.0.1:%d%s" % (server.server_address[1], ", relay " + relay if relay else ""))
+    return agent
+
+
 def serve(port=0, web_dir=None, store=None):
     store = store or Store()
     handler = type("H", (Handler,), {"store": store, "web_dir": web_dir})
@@ -1381,6 +1411,10 @@ if __name__ == "__main__":
     ap.add_argument("--old-box", action="store_true", help="serve no /pb/box.json, like a box from before 3.0")
     ap.add_argument("--router", action="store_true",
                     help="the router asks the box for every device at home (its internet DNS points at the box): it is in the device table")
+    ap.add_argument("--remote", nargs="?", const="", default=None, metavar="RELAY",
+                    help="run the box's real agent for reaching it from away (bin/sinko, `sinko remote`) on 127.0.0.1:8790 against this "
+                         "mock, and say so in box.json; RELAY is the relay to connect to while a phone is paired (e.g. ws://127.0.0.1:8091, "
+                         "the Sinko app's mock relay); none = pairing only")
     ap.add_argument("--update", metavar="VERSION", default=None,
                     help="play the scheduler: a newer version (e.g. 3.4.0) is available and 'Update now' really runs")
     a = ap.parse_args()
@@ -1405,6 +1439,8 @@ if __name__ == "__main__":
         if store.state_group() is not None:        # needs --setup: the state lives in a group that setup creates
             store.edit_state(lambda st: st.setdefault("update", {}).update(
                 {"latest": a.update, "notes": notes, "checked": int(time.time()) - 3 * 3600}))
+    if a.remote is not None:
+        start_remote_agent(store, a.port, a.remote)
     if a.old_box:
         store.box_info = None
     if a.router:

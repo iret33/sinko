@@ -130,6 +130,11 @@ preflight() {
     systemctl is-enabled --quiet "$unit" 2>/dev/null \
       || problem "$unit is not enabled: a box made from this unit would start without it (systemctl enable $unit)"
   done
+  # Reaching the box from away: a box made from this unit must start the agent like any own install does.
+  if ! grep -qs '^SINKO_REMOTE=0' "$CONF_FILE"; then
+    systemctl is-enabled --quiet sinko-remote.service 2>/dev/null \
+      || problem "sinko-remote.service is not enabled, so no box made from this unit could be reached from away (systemctl enable sinko-remote.service)"
+  fi
   # The quick-start card's second step is http://<name>.local/: that needs avahi on every box.
   if ! grep -qs '^SINKO_MDNS=0' "$CONF_FILE"; then
     pkg_installed avahi-daemon \
@@ -332,7 +337,7 @@ build_plan() {
   if [[ -e "$ZEROFILE" || -L "$ZEROFILE" ]]; then
     add_action "Delete $ZEROFILE, left by an earlier seal that did not finish (it fills the whole card)" act_remove_paths "$ZEROFILE"
   fi
-  add_action "Stop the Sinko scheduler and the list refresh (both stay enabled: they start again at the next boot)" act_stop_scheduler
+  add_action "Stop the Sinko scheduler, the list refresh and the agent for reaching the box from away (they stay enabled: they start again at the next boot)" act_stop_scheduler
   if grep -qs '^SINKO_TELEMETRY=' "$CONF_FILE"; then
     add_action "Forget the answer to the anonymous-counter question in $CONF_FILE (the customer is asked again)" act_forget_counter_answer
   fi
@@ -363,6 +368,11 @@ build_plan() {
   local -a gone=()
   mapfile -t gone < <(existing "$TLS_CERT" "${TLS_CERT%.pem}.crt" "${TLS_CERT%.pem}_ca.crt")
   (( ${#gone[@]} == 0 )) || add_action "Remove Pi-hole's HTTPS private key and certificates, so that every box makes its own when Pi-hole first starts: $(join_list "${gone[@]}")" act_remove_paths "${gone[@]}"
+
+  # The agent for reaching the box from away: its X25519 key, the relay route's secret and the phones paired with this unit.
+  # Every box makes its own key and secret when the agent first starts (after the stop above, nothing writes them again).
+  mapfile -t gone < <(existing "$R/etc/sinko/remote")
+  (( ${#gone[@]} == 0 )) || add_action "Remove the key of the agent for reaching the box from away, its relay route and the phones paired with this unit, so that every box makes its own: $(join_list "${gone[@]}")" act_remove_paths "${gone[@]}"
 
   mapfile -t gone < <(existing "$R"/etc/ssh/ssh_host_* | LC_ALL=C sort)
   (( ${#gone[@]} == 0 )) || add_action "Remove the SSH host keys: $(join_list "${gone[@]}")" act_remove_paths "${gone[@]}"
@@ -423,7 +433,7 @@ build_plan() {
 act_nothing() { echo "  (nothing to do)"; }
 
 act_stop_scheduler() {
-  systemctl stop sinko.service sinko-update.service sinko-lists.timer 2>/dev/null || true
+  systemctl stop sinko.service sinko-update.service sinko-lists.timer sinko-remote.service 2>/dev/null || true
   echo "  stopped"
 }
 
@@ -697,6 +707,7 @@ verify_core() {
   [[ ! -e "$STATE_DIR/savings.json" ]] || problem "what the scheduler counted for this family (savings.json) is still there: every box would show it"
   [[ ! -s "$R/etc/machine-id" ]] || problem "the machine id is not empty"
   [[ -z "$(existing "$TLS_CERT" "${TLS_CERT%.pem}.crt" "${TLS_CERT%.pem}_ca.crt")" ]] || problem "Pi-hole's HTTPS private key or certificate is still there"
+  [[ ! -e "$R/etc/sinko/remote" ]] || problem "the key of the agent for reaching the box from away (or the phones paired with this unit) is still there: every box would share it"
   local backups
   for backups in config_backups migration_backup_v6; do       # the second is what Pi-hole keeps of a version 5 setup (setupVars.conf: its password hash)
     if [[ -d "$R/etc/pihole/$backups" ]] && [[ -n "$(find "$R/etc/pihole/$backups" -mindepth 1 -type f -print -quit)" ]]; then

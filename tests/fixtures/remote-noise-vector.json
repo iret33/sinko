@@ -1,0 +1,15 @@
+{
+  "//": "Noise_IK_25519_ChaChaPoly_SHA256, prologue sinko-remote/1: one request and its answer with fixed keys. The box's agent must produce the same bytes (proposals/sinko-remote-access.md). Made by src/remote/noise.ts; test/remote/noise.test.ts checks it.",
+  "protocol": "Noise_IK_25519_ChaChaPoly_SHA256",
+  "prologue": "sinko-remote/1",
+  "phoneSecret": "01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da",
+  "boxSecret": "020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4db",
+  "phoneEphemeralSecret": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+  "boxEphemeralSecret": "040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dd",
+  "boxPublic": "73e79971c9110029723632a80b707bf4f62c125763346e1e8718d6c0dcc3aa3a",
+  "phonePublic": "c8feca81be196cdf2cadeabf13c4903d7632dce4955aa68b6e5d9adef54e2616",
+  "request": "{\"v\":1,\"ts\":1795790000,\"m\":\"GET\",\"p\":\"/api/auth\",\"h\":{\"sid\":\"vector-sid\"}}",
+  "answer": "{\"v\":1,\"s\":200,\"h\":{\"date\":\"Fri, 27 Nov 2026 12:00:00 GMT\",\"content-type\":\"application/json\"},\"b\":\"e30=\"}",
+  "message1": "bb50ff9e82a574cfbf820e97f60fb9c143ec7415cf514f8cfd98eff59e059614cba1668e3dbcc70cf0e0d5c0d2aa58ad7a7675df63d188ab99e083a9835842974a231306e6cff8938e7d08b3774668831a15189ee6764ac939d59a0ed7d31df5f2f23d96ae8088fb463004d1ca332f466fd907d651f62735c6dff342a13bd6c429ed6b949b0e0a554e7d57366b6a7c19353df95ae238179536bd311bbc8253b7bb6dbe4f013ad071cb8c",
+  "message2": "f74e5bb7515d565274967af75d88497dc6fc7fcd607da9dd91a617db86ad01104d6dff75c8fd4a47f22866b647dab9736d67310162c6828898cba8e800c7e2d9d8de67b676c6a4bab62f6ebf75789acf9d8d036e793bbbb9a97fbe1e24f4ba43d88db06ad5dce39434134c2668e909349d3d1e4c3bbc5d6957a6f9c1e39e26348c253a1aeb30a059217e1001ba8ea6ab18c8084e753df0b63a"
+}

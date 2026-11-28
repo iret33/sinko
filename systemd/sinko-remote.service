@@ -1,0 +1,53 @@
+[Unit]
+Description=Sinko reach from away (the parent's paired phones, through Sinko's relay, encrypted end to end)
+Documentation=https://github.com/iret33/sinko
+# Pairing answers only on the home network's interface (port 8790); the relay connection is opened only while a phone is
+# paired. What the relay sees and does not see: docs/privacy.md. A box made from a sealed image makes its own keys here.
+After=pihole-FTL.service network-online.target sinko-firstboot.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/sinko/bin/sinko remote
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+# The box's key, the relay route's secret and the paired phones: /etc/sinko/remote, root only. systemd makes the folder
+# (and keeps it writable under ProtectSystem=strict); the program also makes it, with the same mode.
+ConfigurationDirectory=sinko/remote
+ConfigurationDirectoryMode=0700
+UMask=0077
+# This service is the one part of Sinko that something on the internet can talk to (through the relay, and only after the
+# box has checked that a paired phone sent it), so it gets the sandbox the scheduler cannot have. What it does:
+#   * answers pairing on port 8790 of the home network (SO_BINDTODEVICE: CAP_NET_RAW on kernels before 5.7)
+#   * talks to Pi-hole on 127.0.0.1 and to the relay (wss)                  -> AF_INET, AF_INET6
+#   * reads Pi-hole's settings with `pihole-FTL --config` (webserver.port, dns.interface); when the sandbox stops that, it
+#     falls back to port 80 and the interface of the default route          -> CAP_DAC_READ_SEARCH to read them as root
+#   * writes nothing but its own folder
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A system call outside the list fails instead of killing the process (pihole-FTL's own may need one).
+SystemCallErrorNumber=EPERM
+# Deliberately NOT set: MemoryDenyWriteExecute= (some Python builds need writable+executable memory), User=/DynamicUser=
+# (the folder and the settings it reads are root's; root without capabilities is what is left of it), PrivateNetwork=.
+
+[Install]
+WantedBy=multi-user.target

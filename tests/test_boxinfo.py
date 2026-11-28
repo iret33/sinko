@@ -23,7 +23,8 @@ loader.exec_module(pb)
 
 # Since 3.2 the file also says which box it is (boxId, hostname) and which contract with the app it keeps (api): additions for
 # the app, so "v" stays 1 (architecture.md, "Amendments").
-KEYS = ["v", "api", "version", "boxId", "hostname", "ip", "tz", "utcOffset", "counter", "mdns", "at"]
+# `remote` (3.4) says whether the agent for reaching the box from away runs, and on which port a phone pairs at home.
+KEYS = ["v", "api", "version", "boxId", "hostname", "ip", "tz", "utcOffset", "counter", "mdns", "remote", "at"]
 
 
 class Box(unittest.TestCase):
@@ -87,6 +88,7 @@ class ContentTests(Box):
         self.assertRegex(info["utcOffset"], r"^[+-]\d\d:\d\d$")
         self.assertIs(info["counter"], True)
         self.assertIs(info["mdns"], True)
+        self.assertIsNone(info["remote"])
         self.assertEqual(info["at"], 1790000000)
         self.assertIsInstance(info["at"], int)
 
@@ -163,6 +165,18 @@ class ContentTests(Box):
         with mock.patch.object(pb, "unit_active", lambda name: False):
             self.assertIs(pb.box_info({})["mdns"], False)
         self.assertIs(pb.box_info({}, mdns=False)["mdns"], False)
+
+    def test_remote_means_the_agent_runs_and_names_only_its_version_and_port(self):
+        # The app offers "Reach from away" only for a box whose box.json has remote {v:1, port} (proposals/sinko-remote-access.md):
+        # whether or not a phone is paired, and nothing about the phones.
+        with mock.patch.object(pb, "unit_active", lambda name: name in ("avahi-daemon", "sinko-remote")):
+            self.assertEqual(pb.box_info({})["remote"], {"v": 1, "port": 8790})
+        self.assertIsNone(pb.box_info({})["remote"])
+        self.assertEqual(pb.box_info({}, remote=True)["remote"], {"v": 1, "port": pb.REMOTE_PORT})
+        self.make_pb()
+        pb.write_box_info({}, when=1000)
+        self.assertEqual(pb.write_box_info({}, remote=True, when=1001), "written", "the agent starting is news for the app at once")
+        self.assertEqual(self.read()["remote"], {"v": 1, "port": 8790})
 
     def test_the_address_is_the_default_route_one_and_null_when_there_is_none_or_it_is_no_lan_address(self):
         self.assertEqual(pb.box_info({})["ip"], "192.168.1.50")

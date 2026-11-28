@@ -9,6 +9,9 @@
  *   password     change the parent password
  *   backup       download and restore (the Teleporter archive; a restore only touches children's devices, apps and rules)
  *   power        restart and shut down
+ *   from away    the phones that can reach the box from away (the Sinko app pairs them at home), and "Remove": read from the disabled
+ *                group pb-remote, which the box's agent writes; a removal is asked for in the same group (the page talks only to
+ *                Pi-hole: its content security policy allows nothing else)
  *   counter      the optional anonymous counter
  *   about        version, licence, links
  *
@@ -126,6 +129,17 @@
       boxLearnOffToast: 'Learning is off. What was already learned stays blocked while its app is blocked.',
       boxLearnSummary: 'The box also learned new addresses of these apps: {apps}.',
       boxLearnSee: 'See them',
+      // reaching the box from away (the Sinko app pairs a phone at home; the box's agent keeps the list)
+      boxRemoteTitle: 'Reach from away',
+      boxRemoteLead: 'These phones can control the box with the Sinko app when they are not at home, through Sinko\u2019s relay. Everything they send is sealed so that only this box can read it, and they still need the parent password. To add a phone, open the Sinko app at home: My box, Reach from away.',
+      boxRemoteNone: 'No phone can reach this box from away.',
+      boxRemoteAdded: 'Added {t}', boxRemoteUsed: 'last used {t}', boxRemoteNever: 'not used from away yet',
+      boxRemoteUnnamed: 'A phone',
+      boxRemoteRemove: 'Remove',
+      boxRemoteRemoved: '{name} can no longer reach this box from away.',
+      boxRemoteFail: 'The list of phones could not be read. Try again in a minute.',
+      boxRemoteRemoving: 'Removing\u2026',
+      boxRemoteNotYet: 'The box has not removed {name} yet. Try again in a minute.',
       // counter
       boxCounterTitle: 'Count this box',
       boxCounterSwitch: 'Count this box in the anonymous Sinko counter',
@@ -239,6 +253,16 @@
       boxLearnOffToast: 'تم إيقاف التعلّم. وما تعلّمه من قبل يبقى محظورًا ما دام تطبيقه محظورًا.',
       boxLearnSummary: 'تعلّم الصندوق أيضًا عناوين جديدة لهذه التطبيقات: {apps}.',
       boxLearnSee: 'اعرضها',
+      boxRemoteTitle: 'الوصول من خارج البيت',
+      boxRemoteLead: 'تستطيع هذه الهواتف أن تتحكم بالصندوق من تطبيق سينكو وهي خارج البيت، عبر مرحّل سينكو. كل ما ترسله مختوم بحيث لا يقرؤه إلا هذا الصندوق، وتظل تحتاج إلى كلمة مرور الوالدين. لإضافة هاتف، افتح تطبيق سينكو في البيت: صندوقي، ثم الوصول من خارج البيت.',
+      boxRemoteNone: 'لا يستطيع أي هاتف الوصول إلى هذا الصندوق من خارج البيت.',
+      boxRemoteAdded: 'أُضيف {t}', boxRemoteUsed: 'آخر استخدام {t}', boxRemoteNever: 'لم يُستخدم من خارج البيت بعد',
+      boxRemoteUnnamed: 'هاتف',
+      boxRemoteRemove: 'إزالة',
+      boxRemoteRemoved: 'لم يعد {name} يستطيع الوصول إلى هذا الصندوق من خارج البيت.',
+      boxRemoteFail: 'تعذّرت قراءة قائمة الهواتف. حاول مرة أخرى بعد دقيقة.',
+      boxRemoteRemoving: 'تجري الإزالة\u2026',
+      boxRemoteNotYet: 'لم يُزل الصندوق {name} بعد. حاول مرة أخرى بعد دقيقة.',
       boxCounterTitle: 'احتساب هذا الصندوق',
       boxCounterSwitch: 'احتساب هذا الصندوق في عدّاد سينكو دون ذكر هويتك',
       boxCounterLead: 'اختياري. يساعد المشروع على إظهار عدد صناديق سينكو قيد الاستخدام. ولا يُرسَل شيء قبل أن توافق على شروط الاستخدام، ويمكنك إيقافه من هنا في أي وقت.',
@@ -483,8 +507,39 @@
     var api = typeof raw.api === 'number' && Math.floor(raw.api) === raw.api && raw.api >= 1 && raw.api <= 9999 ? raw.api : 0;
     var id = typeof raw.boxId === 'string' && /^[0-9a-f]{32}$/.test(raw.boxId) ? raw.boxId : '';
     var host = typeof raw.hostname === 'string' && LABEL.test(raw.hostname) && raw.hostname === raw.hostname.toLowerCase() ? raw.hostname : '';
+    var r = raw.remote, port = 0;
+    if (r && typeof r === 'object' && !(r instanceof Array) && r.v === 1 && typeof r.port === 'number' && Math.floor(r.port) === r.port &&
+      r.port >= 1 && r.port <= 65535) port = r.port;
     return { api: api, version: ver, boxId: id, hostname: host, ip: usableIpv4(raw.ip), tz: tz, utcOffset: off, counter: raw.counter === true,
-      mdns: raw.mdns === true, at: at };
+      mdns: raw.mdns === true, remotePort: port, at: at };
+  }
+
+  /**
+   * The phones that can reach the box from away, from the comment of the disabled group pb-remote that the box's agent writes:
+   * { "v": 1, "phones": [{ id, name, added, lastUsed }], "remove": [ids] } (no keys: the agent never writes them). Checked:
+   * [{ id, name, added, lastUsed }], or null when it is not that shape (a hand edit).
+   */
+  function parseRemotePhones(raw) {
+    if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { return null; } }
+    if (!raw || typeof raw !== 'object' || raw.v !== 1 || !(raw.phones instanceof Array)) return null;
+    var whole = function (n) { return typeof n === 'number' && isFinite(n) && Math.floor(n) === n && n > 0 ? n : 0; };
+    var out = [];
+    raw.phones.forEach(function (p) {
+      if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !/^[0-9a-f]{16}$/.test(p.id)) return;
+      out.push({ id: p.id, name: typeof p.name === 'string' ? p.name.slice(0, 40) : '', added: whole(p.added), lastUsed: whole(p.lastUsed) });
+    });
+    return out;
+  }
+
+  /** pb-remote's comment with a request to remove the phone `id` added (the agent acts on it within half a minute). */
+  function remoteRemoveComment(comment, id) {
+    var j = null;
+    try { j = JSON.parse(comment); } catch (e) { j = null; }
+    if (!j || typeof j !== 'object' || j instanceof Array || j.v !== 1) j = { v: 1, phones: [] };
+    var remove = (j.remove instanceof Array ? j.remove : []).filter(function (x) { return typeof x === 'string' && /^[0-9a-f]{16}$/.test(x); });
+    if (remove.indexOf(id) < 0) remove.push(id);
+    j.remove = remove;
+    return JSON.stringify(j);
   }
 
   /** True when the box's own pulse (box.json's `at`) is more than 20 minutes behind the box's clock `nowSec`: the scheduler is not running. */
@@ -605,7 +660,7 @@
     isNewer: isNewer, parseSemver: parseSemver, updateView: updateView, temperature: temperature, memory: memory,
     durationParts: durationParts, roundGap: roundGap, lastDevice: lastDevice, addressRows: addressRows, passwordProblem: passwordProblem,
     keepBoxFields: keepBoxFields, hasSinkoGroups: hasSinkoGroups, safeLinks: safeLinks, backupName: backupName,
-    updateBusy: updateBusy, usableIpv4: usableIpv4, parseBoxInfo: parseBoxInfo, heartbeatLate: heartbeatLate, zoneInfo: zoneInfo,
+    updateBusy: updateBusy, usableIpv4: usableIpv4, parseBoxInfo: parseBoxInfo, parseRemotePhones: parseRemotePhones, remoteRemoveComment: remoteRemoveComment, heartbeatLate: heartbeatLate, zoneInfo: zoneInfo,
     counterOnlineKey: counterOnlineKey, piholeVersion: piholeVersion, pageStamp: pageStamp, staleTarget: staleTarget,
     boxWallTime: boxWallTime, reasonDetails: reasonDetails, restoreVerdict: restoreVerdict, gravityVerdict: gravityVerdict,
     RESTORE_IMPORT: RESTORE_IMPORT, MIN_PASSWORD: MIN_PASSWORD, STALL_SEC: STALL_SEC, HEARTBEAT_LATE_SEC: HEARTBEAT_LATE_SEC
@@ -626,6 +681,9 @@
   var health = null;                 // { system, sensors, blocking, host } as last read (each may be null)
   var hosts = null;                  // dns.hosts, read when the sheet opens
   var links = null;                  // links.json
+  var REMOTE_GROUP = 'pb-remote';    // written by the box's agent (bin/sinko, "Reaching the box from away")
+  var REMOTE_WAIT_MS = 90000;        // the agent looks at the group every 30 s: after this long, the page stops waiting and says so
+  var remote = null;                 // { phones, failed, pending: { id: since ms } }: the phones that can reach the box from away (pb-remote)
   var pihole = '';                   // the Pi-hole version ("v6.3"), read when the sheet opens; '' while unknown or when the box does not say
   var upd = null;                    // { kind: 'update' | 'check', since, checkedBefore }
   var updNotice = '';                // one line under the update card: "could not reach the internet", ...
@@ -691,7 +749,8 @@
     loadLinks();
     loadHosts();
     loadPihole();
-    if (env.refreshBoxInfo) env.refreshBoxInfo().then(function () { renderAll(); });
+    if (env.refreshBoxInfo) env.refreshBoxInfo().then(function () { renderAll(); loadRemote(); });
+    else loadRemote();
     startPolling();
     checkInstalledVersion();
   }
@@ -838,6 +897,12 @@
       el('p', { class: 'box-note', id: 'boxCounterForget', text: t('boxCounterForget') }),
       el('h4', { text: t('boxCounterNotTitle') }), el('p', { class: 'box-note', text: t('boxCounterNot') })]);
 
+    // reaching the box from away
+    ui.remoteNone = el('p', { class: 'box-note', id: 'boxRemoteNone', text: t('boxRemoteNone') });
+    ui.remoteList = el('ul', { class: 'box-addr', id: 'boxRemoteList' });
+    ui.remoteMsg = el('p', { class: 'box-msg', id: 'boxRemoteMsg', role: 'status', 'aria-live': 'polite' });
+    ui.remoteCard = card('boxRemoteCard', 'boxRemoteTitle', [el('p', { class: 'box-note', text: t('boxRemoteLead') }), ui.remoteNone, ui.remoteList, ui.remoteMsg]);
+
     // about
     ui.aboutLinks = el('ul', { class: 'box-links' });
     ui.aboutVersion = el('p', { class: 'box-about-version', id: 'boxAboutVersion' });
@@ -845,13 +910,13 @@
     ui.aboutCard = card('boxAbout', 'boxAboutTitle', [ui.aboutVersion, ui.aboutPihole, el('p', { class: 'box-note', text: t('boxAboutLicence') }), ui.aboutLinks,
       el('p', { class: 'box-note', text: t('boxAboutTrademark') })]);
 
-    [ui.updCard, ui.healthCard, ui.learnCard, ui.netCard, ui.pwCard, ui.backupCard, ui.powerCard, ui.counterCard, ui.aboutCard].forEach(function (c) { body.appendChild(c); });
+    [ui.updCard, ui.healthCard, ui.learnCard, ui.netCard, ui.pwCard, ui.backupCard, ui.powerCard, ui.remoteCard, ui.counterCard, ui.aboutCard].forEach(function (c) { body.appendChild(c); });
   }
 
   // ---------------------------------------------------------------- rendering
   function renderAll() {
     if (!ui) return;
-    renderUpdate(); renderHealth(); renderLearn(); renderNetwork(); renderCounter(); renderAbout(); renderPower(); renderAuto();
+    renderUpdate(); renderHealth(); renderLearn(); renderNetwork(); renderRemote(); renderCounter(); renderAbout(); renderPower(); renderAuto();
   }
 
   function agoText(sec) {
@@ -1071,6 +1136,31 @@
     var show = !!key && st.telemetry.on !== false;
     ui.counterOnline.hidden = !show;
     if (show) ui.counterOnline.textContent = t(key, { n: env.formatCount(st.community.online) });
+  }
+
+  /** The phones that can reach the box from away: shown only on a box whose agent runs (box.json `remote`). */
+  function renderRemote() {
+    if (!ui) return;
+    var info = boxInfo();
+    ui.remoteCard.hidden = !(info && info.remotePort);
+    if (ui.remoteCard.hidden) return;
+    var phones = remote && remote.phones;
+    ui.remoteNone.hidden = !(phones && !phones.length);
+    ui.remoteMsg.textContent = remote && remote.failed ? t('boxRemoteFail') : '';
+    ui.remoteList.textContent = '';
+    if (!phones) return;
+    var now = env.serverNowSec();
+    phones.forEach(function (p) {
+      var name = p.name || t('boxRemoteUnnamed');
+      var when = [p.added ? t('boxRemoteAdded', { t: agoText(now - p.added) }) : '',
+        p.lastUsed ? t('boxRemoteUsed', { t: agoText(now - p.lastUsed) }) : t('boxRemoteNever')].filter(Boolean).join(' · ');
+      // Placed where the other cards put a copy or "Allow again" button (.box-allow), so the row keeps its shape while it waits.
+      var action = remote.pending[p.id] ? el('span', { class: 'box-note box-allow box-remote-wait', role: 'status', text: t('boxRemoteRemoving') })
+        : button('btn-small box-allow', 'boxRemoteRemove', function () { onRemovePhone(p, name); }, { 'aria-label': t('boxRemoteRemove') + ': ' + name });
+      // The phone's name is what the parent looks for (it is the name the phone gives itself); when it was added and used, under it.
+      ui.remoteList.appendChild(el('li', { class: 'box-addr-row' }, [el('span', { class: 'box-addr-value box-remote-name', text: name }),
+        el('span', { class: 'box-label', text: when }), action]));
+    });
   }
 
   /** The switch (learn.on in the shared state) and what the box learned (the page reads the rules with the rest of Pi-hole's lists). */
@@ -1352,6 +1442,26 @@
       if (v && v !== pihole) { pihole = v; renderAbout(); }
     }, function () { /* hidden quietly: About is complete without it */ });
   }
+  /** pb-remote, read fresh: { comment } ('' when the box has written nothing yet: no phone was ever paired). */
+  function readRemoteGroup() {
+    return quiet('GET', '/api/groups/' + encodeURIComponent(REMOTE_GROUP)).then(function (j) {
+      var g = j && j.groups instanceof Array ? j.groups[0] : null;
+      return { comment: g && typeof g.comment === 'string' ? g.comment : '' };
+    }, function (e) { if (e && e.status === 404) return { comment: '' }; throw e; });
+  }
+  function loadRemote() {
+    var info = boxInfo();
+    if (!(info && info.remotePort)) { renderRemote(); return Promise.resolve(); }
+    return readRemoteGroup().then(function (g) {
+      var pending = remote ? remote.pending : {};
+      var phones = g.comment ? parseRemotePhones(g.comment) : [];
+      remote = { phones: phones || (remote && remote.phones) || null, failed: !phones, pending: pending };
+      Object.keys(pending).forEach(function (id) {
+        if (!(remote.phones || []).some(function (p) { return p.id === id; })) delete pending[id];
+      });
+      renderRemote();
+    }, function () { remote = { phones: remote && remote.phones, failed: true, pending: remote ? remote.pending : {} }; renderRemote(); });
+  }
   function loadLinks() {
     if (links) return;
     fetch('/pb/links.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; })
@@ -1410,6 +1520,32 @@
       return env.reload();
     }).then(function () { renderLearn(); }, function (e) {
       btn.disabled = false;
+      env.toast(t('failed', { e: e && e.message ? e.message : String(e) }), true);
+    });
+  }
+  /** Asks the box's agent to remove a phone: its id goes into pb-remote's `remove` (read fresh, so another writer's change is kept);
+   *  the agent looks every half minute, removes it and writes the list again. The page watches until the phone is gone. */
+  function onRemovePhone(p, name) {
+    if (!remote) return;
+    remote.pending[p.id] = nowMs();
+    renderRemote();
+    readRemoteGroup().then(function (g) {
+      return env.call('PUT', '/api/groups/' + encodeURIComponent(REMOTE_GROUP), { name: REMOTE_GROUP, comment: remoteRemoveComment(g.comment, p.id), enabled: false });
+    }).then(function () {
+      var started = nowMs();
+      (function watch() {
+        setTimeout(function () {
+          if (!remote || !remote.pending[p.id]) return;
+          loadRemote().then(function () {
+            if (!remote.pending[p.id]) { env.toast(t('boxRemoteRemoved', { name: name })); return; }
+            if (nowMs() - started < REMOTE_WAIT_MS) { watch(); return; }
+            delete remote.pending[p.id]; renderRemote();
+            env.toast(t('boxRemoteNotYet', { name: name }), true);
+          });
+        }, 3000);
+      })();
+    }, function (e) {
+      delete remote.pending[p.id]; renderRemote();
       env.toast(t('failed', { e: e && e.message ? e.message : String(e) }), true);
     });
   }

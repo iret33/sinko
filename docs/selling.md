@@ -56,7 +56,9 @@ that promises more than the README does. Recommend Screen Time (iPhone) or Famil
   cover part of this; the seller of the finished kit is responsible for the rest.
 * Decide and publish your warranty and returns policy, and how a customer gets help (a person who reads
   [`docs/troubleshooting.md`](troubleshooting.md) first, then you). **A ready-made box has no login, for you as well as
-  for the customer: you cannot connect to it.** Support works with what the parent can show you: a screenshot of
+  for the customer: you cannot connect to it.** *Reach from away* in the Sinko app does not change that: only the phones the
+  parent pairs at home get through, encrypted end to end, and the relay (which the project runs) can neither read nor send
+  anything of its own. Support works with what the parent can show you: a screenshot of
   *My box*, the router's list of connected devices, and, as the last step, a re-flash (the parent's backup from *My box →
   Backup* brings devices and rules back). Plan your support around that, and say so on the product page. A box whose
   update was cut short by a power failure usually puts itself right within a quarter of an hour (it installs the version

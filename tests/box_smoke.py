@@ -8,6 +8,7 @@ narrow, motion, screenshots. The scheduler on the box is played by mock_pihole.S
 says (and drops a power request that arrives while an update runs, as bin/sinko does); /pb/box.json is served by the mock (`store.box_info`).
 """
 import argparse
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -226,8 +227,10 @@ def part_structure(browser):
                "[%s] closing returns focus to the link that opened it" % lang)
         open_box(page)
         ids = page.evaluate("() => [...document.querySelectorAll('#boxBody > section')].map(s => s.id)")
-        expect(ids == ["boxUpdates", "boxHealth", "boxLearnCard", "boxNet", "boxPw", "boxBackup", "boxPower", "boxCounterCard", "boxAbout"],
-               "[%s] the sheet has its nine cards in order: %s" % (lang, ids))
+        expect(ids == ["boxUpdates", "boxHealth", "boxLearnCard", "boxNet", "boxPw", "boxBackup", "boxPower", "boxRemoteCard", "boxCounterCard",
+                       "boxAbout"], "[%s] the sheet has its ten cards in order: %s" % (lang, ids))
+        # Reach from away is shown only on a box whose agent runs (box.json `remote`); the mock's box has none by default.
+        expect(not page.is_visible("#boxRemoteCard"), "[%s] no 'Reach from away' card on a box without the agent" % lang)
         titles = page.evaluate("() => [...document.querySelectorAll('#boxBody > section > h3')].map(h => h.textContent)")
         expect(all(titles), "[%s] every card has a heading" % lang)
         expect(page.is_visible("#boxCounterCard"), "[%s] the counter card is there on a box whose box.json says it has a counter" % lang)
@@ -1381,6 +1384,46 @@ def part_learn(browser):
         ctx.close()
 
 
+def part_remote(browser):
+    """Reach from away: the card shows only on a box whose agent runs (box.json `remote`), lists the phones the agent wrote into
+    pb-remote (never asking another port: Pi-hole's content security policy, which the mock sends too, allows only the box's own),
+    and Remove asks for the removal in the same group, which the real agent then acts on."""
+    for lang in ("en", "ar"):
+        url, store = make_site()
+        port = int(url.rstrip("/").rsplit(":", 1)[1])
+        agent = mock_pihole.start_remote_agent(store, port, agent_port=0)
+        try:
+            agent.api.login()
+            for name in ("Sara's iPhone", "هاتف أمي"):
+                key = base64.b64encode(os.urandom(32)).decode()
+                status, _ = agent.pair(agent.api.sid, {"v": 1, "phoneKey": key, "name": name})
+                expect(status == 200, "[%s] test setup: paired %s" % (lang, name))
+                agent.pair_tries.clear()
+            agent.mirror_once()
+            ctx, page = open_page(browser, url, lang)
+            errors = []
+            page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            open_box(page)
+            names = lambda: page.evaluate("() => [...document.querySelectorAll('#boxRemoteList .box-remote-name')].map(n => n.textContent)")
+            expect(eventually(lambda: names() == ["Sara's iPhone", "هاتف أمي"]), "[%s] the card lists the paired phones: %s" % (lang, names()))
+            expect(page.is_visible("#boxRemoteCard") and T(lang, "boxRemoteLead") in box_text(page), "[%s] with what it means" % lang)
+            expect(T(lang, "boxRemoteNever") in page.inner_text("#boxRemoteList"), "[%s] a phone not used from away yet says so" % lang)
+            page.locator("#boxRemoteCard").scroll_into_view_if_needed()
+            shot(page, "box-remote-%s.png" % lang)
+            page.click("#boxRemoteList li:first-child button")
+            expect(eventually(lambda: T(lang, "boxRemoteRemoving") in page.inner_text("#boxRemoteList")), "[%s] Remove says it is under way" % lang)
+            group = lambda: json.loads(next(g for g in store.groups if g["name"] == "pb-remote")["comment"])
+            expect(eventually(lambda: len(group()["remove"]) == 1), "[%s] the removal is asked for in pb-remote: %s" % (lang, group()))
+            expect(next(g for g in store.groups if g["name"] == "pb-remote")["enabled"] is False, "[%s] and the group stays switched off" % lang)
+            agent.mirror_once()                                      # what the agent does within half a minute
+            expect(eventually(lambda: names() == ["هاتف أمي"], seconds=12), "[%s] once the box removed it, it is gone from the list: %s" % (lang, names()))
+            expect([p["name"] for p in agent.store.phones()] == ["هاتف أمي"], "[%s] and the box no longer lets it in" % lang)
+            expect(not [e for e in errors if "Content Security Policy" in e], "[%s] nothing the page did was refused by the content security policy: %s" % (lang, errors))
+            ctx.close()
+        finally:
+            agent.stop()
+
+
 def part_counter(browser):
     for lang in ("en", "ar"):
         url, store = make_site()
@@ -1986,7 +2029,7 @@ def part_screenshots(browser):
 
 PARTS = [("structure", part_structure), ("update", part_update), ("stale", part_stale), ("health", part_health), ("network", part_network), ("help", part_help),
          ("heartbeat", part_heartbeat), ("password", part_password),
-         ("backup", part_backup), ("power", part_power), ("learn", part_learn), ("counter", part_counter), ("about", part_about), ("firstrun", part_firstrun),
+         ("backup", part_backup), ("power", part_power), ("learn", part_learn), ("remote", part_remote), ("counter", part_counter), ("about", part_about), ("firstrun", part_firstrun),
          ("banner", part_banner), ("branding", part_branding), ("contrast", part_contrast), ("narrow", part_narrow), ("motion", part_motion),
          ("screenshots", part_screenshots)]
 

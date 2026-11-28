@@ -3,6 +3,16 @@
 All notable changes to Sinko. Versions follow [Semantic Versioning](https://semver.org); the newest release is at the top.
 Boxes learn about a release from this repository's GitHub releases, whose notes are the section of this file.
 
+## [3.4.0] - Unreleased
+
+### Added
+- **Reach the box from away.** The Sinko app for phones can now control the box when the phone is not at home (mobile data,
+  work, a hotel). Pair a phone at home, signed in, in the app's *My box*; from then on its requests reach the box through
+  Sinko's relay, encrypted end to end between that phone and the box, so the relay passes them on without being able to read
+  or change them. Nothing leaves the home network until a phone is paired, and the box still asks for the parent password
+  for everything. The page's *My box* lists the phones that can reach the box (*Reach from away*) and can remove one. What the
+  relay sees and keeps is in the privacy statement. On your own box, `SINKO_REMOTE=0` when you install leaves it out.
+
 ## [3.3.3] - 2026-11-27
 
 ### Changed
