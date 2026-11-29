@@ -413,7 +413,7 @@ class SchedulerSim:
         self.offline = offline            # a check cannot reach GitHub: nothing changes
         self.rolled_back = rolled_back    # what a failed run reports: True (the old version is back), False, or None (not known)
         self.handled = {"update": None, "check": None, "power": None}
-        self.log = []                     # ("update", "3.4.0"), ("check", None), ("power", "reboot"), ("power-dropped", "reboot") in order
+        self.log = []                     # ("update", "3.5.0"), ("check", None), ("power", "reboot"), ("power-dropped", "reboot") in order
         store.scheduler = self
 
     def _later(self, seconds, fn, *args):
@@ -1416,7 +1416,7 @@ if __name__ == "__main__":
                          "mock, and say so in box.json; RELAY is the relay to connect to while a phone is paired (e.g. ws://127.0.0.1:8091, "
                          "the Sinko app's mock relay); none = pairing only")
     ap.add_argument("--update", metavar="VERSION", default=None,
-                    help="play the scheduler: a newer version (e.g. 3.4.0) is available and 'Update now' really runs")
+                    help="play the scheduler: a newer version (e.g. 3.5.0) is available and 'Update now' really runs")
     a = ap.parse_args()
     httpd, store = serve(a.port, a.web)
     if a.setup:
