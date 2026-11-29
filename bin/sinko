@@ -67,6 +67,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import io
 import ipaddress
 import json
 import logging
@@ -2970,7 +2971,7 @@ def system_hostname():
     return name if LABEL_RE.match(name) else None
 
 
-def box_info(conf=None, ip="default", when=None, mdns=None, remote=None) -> dict:
+def box_info(conf=None, ip="default", when=None, mdns=None, remote=None, before=None) -> dict:
     """The content of /pb/box.json: {"v":1,"api","version","boxId","hostname","ip","tz","utcOffset","counter","mdns","remote","at"}.
     `api` is BOX_API. `boxId` is this box's own random number (box_id), so that the app knows the box again at another
     address, and `hostname` the name it answers to as <hostname>.local (null when either is not known). `ip` is the
@@ -2981,7 +2982,9 @@ def box_info(conf=None, ip="default", when=None, mdns=None, remote=None) -> dict
     the family. Nothing else about the family is in it: not the local name of the page, the children, the rules or the
     counter's id or address. `remote` is {"v":1,"port":REMOTE_PORT} while the agent that lets paired phones reach the box
     from away answers pairing on this box and can pair a phone (remote_ready; whether or not one is paired), else null: the app
-    offers "Reach from away" only then. It says nothing about the phones."""
+    offers "Reach from away" only then. It says nothing about the phones. While the agent answers but Pi-hole did not answer it
+    just now, `remote` stays what `before` (the box.json there is now; read when not given) says: only exactly what this
+    program writes counts."""
     conf = read_config() if conf is None else conf
     if ip == "default":
         try:
@@ -2992,6 +2995,11 @@ def box_info(conf=None, ip="default", when=None, mdns=None, remote=None) -> dict
         mdns = unit_active("avahi-daemon")
     if remote is None:
         remote = remote_ready()
+    if remote is None:
+        if before is None:
+            path = box_info_path()
+            before = read_json_file(path) if path else None
+        remote = isinstance(before, dict) and before.get("remote") == {"v": 1, "port": REMOTE_PORT}
     now = time.time() if when is None else when
     return {"v": 1, "api": BOX_API, "version": VERSION, "boxId": box_id(), "hostname": system_hostname(),
             "ip": ip if valid_lan_ip(ip) else None, "tz": timezone_name(), "utcOffset": utc_offset_text(),
@@ -3014,8 +3022,8 @@ def write_box_info(conf=None, ip="default", force: bool = False, root=None, when
     path = box_info_path(root)
     if path is None:
         return "nowhere"
-    info = box_info(conf, ip, when, mdns, remote)
     old = read_json_file(path)
+    info = box_info(conf, ip, when, mdns, remote, before=old if isinstance(old, dict) else {})
     if not force and isinstance(old, dict) and _is_number(old.get("at")):
         same = {k: v for k, v in old.items() if k != "at"} == {k: v for k, v in info.items() if k != "at"}
         age = info["at"] - old["at"]
@@ -6827,8 +6835,11 @@ REMOTE_BACKOFF_FIRST = 5
 REMOTE_BACKOFF_MAX = 300
 REMOTE_IDLE = 75                        # the relay pings every 30 s: this long without a byte means the link is gone
 REMOTE_GUARD_EVERY = 60                 # how long requests from away trust the answer of the session-free check (s); pairing asks each time
-REMOTE_PAIR_TIMEOUT = 10                # a connection to the pairing port that says nothing for this long is closed (s)
-REMOTE_PAIR_CONNECTIONS = 16            # connections to the pairing port at once: one more is closed at once
+REMOTE_GUARD_AGAIN = 10                 # ... but trusts "Pi-hole lets this machine in" this long (s): refusing is the safe side
+REMOTE_GUARD_UNKNOWN_MAX = 1800         # box.json keeps its `remote` while Pi-hole does not answer the agent, at most this long (s)
+REMOTE_PAIR_TIMEOUT = 10                # a request to the pairing port must have arrived in full this long after it was taken in (s)
+REMOTE_PAIR_CONNECTIONS = 16            # connections to the pairing port at once from the home network: one more is closed at once
+REMOTE_PAIR_PER_ADDRESS = 4             # ... at most this many of them from one address (the app keeps one open at most)
 REMOTE_PAIR_RETRY = 60                  # how often the agent tries again to have the pairing port when another program holds it (s)
 REMOTE_START_GRACE = 20                 # box.json waits this long after the agent started for it to answer pairing (s)
 REMOTE_ID_LEN = 16
@@ -6843,8 +6854,9 @@ REMOTE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 _REMOTE_PATH_RE = re.compile(r"^/(?:api|pb)/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*(?:\?[A-Za-z0-9._~!$&'()*+,;=:@/?%-]*)?\Z")
 _REMOTE_HEADER_VALUE_RE = re.compile(r"^[\x20-\x7e]{0,512}\Z")
 # sinko-remote.service starts `sinko remote` only when the program it would run holds the line below: its ExecCondition= looks for
-# it with grep. A release from before 3.4.0, put back by `sinko rollback` or `sinko update --ref`, leaves the unit behind with a
-# program that has no agent, which would fail every 10 s for ever. Keep the text on one line, and nowhere else in this file.
+# it with grep, outside the unit's sandbox ("+"). A release from before 3.4.0, put back by `sinko rollback` or `sinko update
+# --ref`, leaves the unit behind with a program that has no agent, which would fail every 10 s for ever. Keep the text on one
+# line, and nowhere else in this file.
 REMOTE_AGENT_MARK = "sinko-remote: this program has the agent"
 
 # ---- X25519 (RFC 7748) --------------------------------------------------------
@@ -7534,14 +7546,19 @@ class RelayLink:
         self._lock = threading.Lock()
 
     def want(self, yes: bool) -> None:
+        """Be connected or not. Only a change wakes the connection from its back-off: the agent says what it wants every 30 s
+        while a phone is paired, and a wake each time made every box try an unreachable relay every 30 s instead of backing off
+        to five minutes, and call it again at the very moment it dropped them all, with no jitter. A connection that is wanted
+        but has no thread (the one before ended just as it was wanted again) gets one on every call."""
         with self._lock:
-            self._wanted = yes
+            if yes != self._wanted:
+                self._wanted = yes
+                self._wake.set()                 # before a new thread starts below: its first round takes this wake
             if yes and (self._thread is None or not self._thread.is_alive()):
                 self._thread = threading.Thread(target=self._run, name="sinko-relay", daemon=True)
                 self._thread.start()
             if not yes and self._ws is not None:
                 self._ws.close()
-            self._wake.set()
 
     def wanted(self) -> bool:
         return self._wanted
@@ -7623,7 +7640,10 @@ class RemoteAgent:
         self.at_once = threading.BoundedSemaphore(REMOTE_AT_ONCE)
         self.pair_tries = collections.deque()
         self.pair_lock = threading.Lock()
-        self._guard = (0.0, False)
+        self._guard = (0.0, False)                # (when, Pi-hole's answer) on the monotonic clock; when 0: not asked yet
+        self._guard_lock = threading.Lock()
+        self._guard_said = None                   # the answer the journal was last told about (it is told only of a change)
+        self._guard_answered = self._born         # when Pi-hole last answered at all (see can_pair)
 
     # -- Pi-hole on this machine
     def pihole(self, method: str, path: str, headers: dict, body: bytes | None, limit: int):
@@ -7663,38 +7683,71 @@ class RemoteAgent:
         it reaches a time server, and a clock that was ahead can be put back)."""
         return self.clock() - (self.monotonic() - self._born)
 
-    def guarded(self, fresh: bool = False) -> bool:
-        """Pi-hole wants a session from this machine too. Every relayed request reaches Pi-hole from 127.0.0.1: a Pi-hole
-        that has no password, or lets local callers in without one (webserver.api.localAPIauth false on older v6), would
-        let anyone who reached the relay route use the box. Checked by asking, not by reading a setting whose name changed
-        between versions. Requests from away (only paired phones can send any) trust the answer for a minute; `fresh` asks
-        again (pairing: a phone paired in that minute could use the box from away for good)."""
+    def _guard_kept(self, fresh: bool):
+        """The answer about Pi-hole's password that guarded() may still take from its memory, or None (ask)."""
         at, ok = self._guard
-        now = time.monotonic()
-        if not fresh and at and now - at < REMOTE_GUARD_EVERY:
-            return ok
+        if not at:
+            return None
+        age = self.monotonic() - at
+        if fresh:
+            return False if not ok and age < REMOTE_GUARD_AGAIN else None
+        return ok if age < REMOTE_GUARD_EVERY else None
+
+    def guarded(self, fresh: bool = False):
+        """True when Pi-hole wants a session from this machine too, False when it lets this machine in without one, None when
+        Pi-hole did not answer (not known: whoever would let something through takes it as False, and it is asked again next
+        time). Every relayed request reaches Pi-hole from 127.0.0.1: a Pi-hole that has no password, or lets local callers in
+        without one (webserver.api.localAPIauth false on older v6), would let anyone who reached the relay route use the box.
+        Checked by asking, not by reading a setting whose name changed between versions.
+          * Requests from away (only paired phones can send any) and box.json's question trust an answer for a minute.
+          * `fresh` (pairing, the list and unpairing at home) never trusts "it wants a password": a phone paired in that minute
+            after the password was removed could use the box from away for good. It trusts "it lets this machine in" for
+            REMOTE_GUARD_AGAIN seconds: refusing is the safe side, and requests with made-up sessions then cost Pi-hole nothing.
+          * The journal is told when the answer changes, not at every request."""
+        kept = self._guard_kept(fresh)
+        if kept is not None:
+            return kept
         try:
             status, sess = self._auth("")
-            ok = not (status == 200 and sess.get("valid") is True)
         except TRANSPORT_ERRORS:
-            return False                     # not known: refuse, and ask again next time
-        if not ok:
+            return None
+        ok = not (status == 200 and sess.get("valid") is True)
+        with self._guard_lock:
+            self._guard = (self.monotonic(), ok)
+            self._guard_answered = self._guard[0]
+            said, self._guard_said = self._guard_said, ok
+        if not ok and said is not False:
             log.warning("remote: Pi-hole lets this machine in without a password: nothing is passed on from away, and no phone "
                         "can pair, until it asks for one (set a password; on Pi-hole v6.0-6.2 keep webserver.api.localAPIauth on)")
-        self._guard = (now, ok)
+        elif ok and said is False:
+            log.info("remote: Pi-hole asks this machine for a password again: phones can pair and reach the box from away")
+        return ok
+
+    def can_pair(self):
+        """The answer to box.json's question (GET /remote/v1/ready on 127.0.0.1): True when the agent can pair a phone (Pi-hole
+        wants a password, without which it pairs none), False when it cannot, None when Pi-hole did not answer just now. box.json
+        then keeps what it says: a moment like that (FTL restarting, the nightly list refresh) must not take pairing and the
+        page's list of phones away for minutes. Not known for REMOTE_GUARD_UNKNOWN_MAX in a row (since Pi-hole last answered,
+        or since the agent started) is False: a box whose Pi-hole never answers the agent cannot pair a phone either."""
+        ok = self.guarded()
+        if ok is None and self.monotonic() - self._guard_answered >= REMOTE_GUARD_UNKNOWN_MAX:
+            return False
         return ok
 
     def session_valid(self, sid) -> bool:
         """The parent's session, for pairing and the other calls on REMOTE_PORT (and unpairing from away). The session first,
         then whether Pi-hole wants a password at all, asked now and not taken from the minute-long memory: a Pi-hole without
-        one says `valid` for any made-up session, and in this order a password removed between the two answers is seen."""
+        one says `valid` for any made-up session, and in this order a password removed between the two answers is seen. A
+        Pi-hole that let this machine in a moment ago is not asked at all (guarded, `fresh`)."""
         if not isinstance(sid, str) or not sid or len(sid) > 128 or not _REMOTE_HEADER_VALUE_RE.match(sid):
+            return False
+        if self._guard_kept(fresh=True) is False:
             return False
         try:
             status, sess = self._auth(sid)
         except TRANSPORT_ERRORS:
             return False
-        return status == 200 and sess.get("valid") is True and self.guarded(fresh=True)
+        return status == 200 and sess.get("valid") is True and self.guarded(fresh=True) is True
 
     # -- the relay connection follows the phones
     def sync_link(self) -> None:
@@ -7951,18 +8004,50 @@ def _remote_peer_is_box(address: str) -> bool:
     return ip is not None and ip.is_loopback
 
 
+class _RemoteReader(io.RawIOBase):
+    """What the pairing handler reads, every read bounded by what is left of the time its request has (_RemoteHandler.until):
+    a device that sends a byte now and then gets no more time for its request than one that sends nothing."""
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buf) -> int:
+        left = self.handler.until - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the request did not arrive in time")      # BaseHTTPRequestHandler closes the connection
+        self.handler.connection.settimeout(left)
+        return self.handler.connection.recv_into(buf)
+
+
 class _RemoteHandler(http.server.BaseHTTPRequestHandler):
     server_version = "sinko-remote"
     sys_version = ""
     protocol_version = "HTTP/1.1"
     agent = None                              # set on the server class
-    timeout = REMOTE_PAIR_TIMEOUT             # each read: a request, or the next one on a connection that is kept open
+    timeout = REMOTE_PAIR_TIMEOUT             # a whole request (see setup); an answer is written with it too
+
+    def setup(self):
+        super().setup()
+        # A request must have arrived in full (line, headers, body) `timeout` seconds after its connection was taken in, however
+        # it trickles in: a timeout on each read let a device at home hold a connection for ever with a byte every few seconds.
+        # One more request on a connection kept open gets as long again, from the answer before it.
+        self.until = time.monotonic() + self.timeout
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_RemoteReader(self))
+
+    def handle_one_request(self):
+        super().handle_one_request()
+        self.until = time.monotonic() + self.timeout
 
     def log_message(self, fmt, *args):        # no addresses in the journal
         pass
 
     def _send(self, status: int, obj=None, extra=None) -> None:
         data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode()
+        self.connection.settimeout(self.timeout)          # the last read may have left only a moment of the request's time
         self.send_response(status)
         # No CORS headers: only the app (native) asks here. The page reads the phones from Pi-hole (pb-remote).
         headers = {"Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": str(len(data))}
@@ -7986,9 +8071,9 @@ class _RemoteHandler(http.server.BaseHTTPRequestHandler):
         if not self._allowed():
             return
         if self._path() == "/remote/v1/ready" and _remote_peer_is_box(self.client_address[0]):
-            # For box.json and the doctor, on this box only: the server answers, and Pi-hole wants a password (else it pairs
-            # no phone). Nothing the app asks: it learns the same from box.json.
-            return self._send(200, {"v": 1, "pairing": self.agent.guarded()})
+            # For box.json and the doctor, on this box only: the server answers, and whether it can pair a phone (RemoteAgent.
+            # can_pair: true, false, or null when Pi-hole did not answer just now). Nothing the app asks: it reads box.json.
+            return self._send(200, {"v": 1, "pairing": self.agent.can_pair()})
         if self._path() != "/remote/v1/phones":
             return self._send(404, _remote_error("not_found", "Not found"))
         self._send(*self.agent.phone_list(self.headers.get("sid")))
@@ -8017,15 +8102,23 @@ class _RemoteHandler(http.server.BaseHTTPRequestHandler):
 
 
 class RemoteServer(http.server.ThreadingHTTPServer):
-    """Pairing's HTTP server. A device at home that opens connections and says nothing must not stop pairing, nor tie up the
-    agent: a connection silent for `timeout` seconds is closed, and one beyond `connections` at once is closed at once."""
+    """Pairing's HTTP server. A device at home that opens connections and sends nothing, or a byte now and then, must not stop
+    pairing nor box.json's question, nor tie up the agent:
+      * a request must have arrived in full `timeout` seconds after its connection was taken in, or the connection is closed;
+      * the home network has `connections` at once, at most `per_address` of them from one address; one more is closed at once;
+      * the box itself (127.0.0.0/8: box.json and the doctor ask whether the agent can pair) is never counted, so nothing on the
+        home network can shut its question out (its programs are the box's own; the deadline bounds each connection);
+      * an address outside the home network is closed at once, before it takes a place."""
     daemon_threads = True
+    block_on_close = False                       # stopping does not wait for connections (each ends by its deadline anyway)
     allow_reuse_address = True
     request_queue_size = 16
 
     def __init__(self, agent: RemoteAgent, address, timeout: float = REMOTE_PAIR_TIMEOUT,
-                 connections: int = REMOTE_PAIR_CONNECTIONS):
-        self._places = threading.BoundedSemaphore(connections)
+                 connections: int = REMOTE_PAIR_CONNECTIONS, per_address: int = REMOTE_PAIR_PER_ADDRESS):
+        self._limits = (connections, per_address)
+        self._held = collections.Counter()       # the home network's addresses that have connections now, and how many
+        self._held_lock = threading.Lock()       # taken in on the server's thread, let go on each connection's own
         handler = type("RemoteHandler", (_RemoteHandler,), {"agent": agent, "timeout": timeout})
         super().__init__(address, handler, bind_and_activate=False)
         try:
@@ -8037,21 +8130,44 @@ class RemoteServer(http.server.ThreadingHTTPServer):
             self.server_close()
             raise
 
+    def verify_request(self, request, client_address) -> bool:
+        return _remote_peer_ok(client_address[0])          # else socketserver closes it at once; the handler checks again
+
+    @staticmethod
+    def _counted(client_address):
+        """The address a connection is counted under, or None for the box itself."""
+        return None if _remote_peer_is_box(client_address[0]) else client_address[0]
+
     def process_request(self, request, client_address):
-        if not self._places.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
+        who = self._counted(client_address)
+        if who is not None:
+            connections, per_address = self._limits
+            with self._held_lock:
+                room = self._held[who] < per_address and sum(self._held.values()) < connections
+                if room:
+                    self._held[who] += 1
+            if not room:
+                self.shutdown_request(request)
+                return
         try:
             super().process_request(request, client_address)
         except BaseException:                    # no thread was started for it
-            self._places.release()
+            self._let_go(who)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._places.release()
+            self._let_go(self._counted(client_address))
+
+    def _let_go(self, who) -> None:
+        if who is None:
+            return
+        with self._held_lock:
+            self._held[who] -= 1
+            if self._held[who] <= 0:
+                del self._held[who]
 
 
 def default_route_interface():
@@ -8121,9 +8237,10 @@ class RemotePairing:
 def remote_answers(port: int = REMOTE_PORT, timeout: float = REMOTE_PIHOLE_TIMEOUT + 2) -> str:
     """What the agent says on this box, asked on 127.0.0.1 (it answers on every interface): "ready" (it answers pairing, and
     Pi-hole wants a password, without which it pairs no phone), "unsafe" (it answers, but Pi-hole lets this machine in without
-    a password, or does not answer), or "silent" (nothing answers on the port, or not the agent). The agent may have to ask
-    Pi-hole first, which can be slow (the nightly list refresh): it is waited for longer than the agent waits for Pi-hole, so a
-    slow Pi-hole is not taken for an agent that does not answer (box.json would drop `remote` for five minutes)."""
+    a password, or has not answered it for REMOTE_GUARD_UNKNOWN_MAX), "unknown" (it answers, but Pi-hole did not answer it
+    just now), or "silent" (nothing answers on the port, or not the agent). The agent may have to ask Pi-hole first, which can
+    be slow (the nightly list refresh): it is waited for longer than the agent waits for Pi-hole, so a slow Pi-hole is not
+    taken for an agent that does not answer."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request("GET", "/remote/v1/ready", headers={"Accept": "application/json"})
@@ -8133,26 +8250,30 @@ def remote_answers(port: int = REMOTE_PORT, timeout: float = REMOTE_PIHOLE_TIMEO
         return "silent"
     finally:
         conn.close()
-    if resp.status != 200 or not isinstance(j, dict) or j.get("v") != 1 or not isinstance(j.get("pairing"), bool):
+    if resp.status != 200 or not isinstance(j, dict) or j.get("v") != 1 or "pairing" not in j:
         return "silent"
-    return "ready" if j["pairing"] else "unsafe"
+    pairing = j["pairing"]
+    return "ready" if pairing is True else "unsafe" if pairing is False else "unknown" if pairing is None else "silent"
 
 
-def remote_ready(state=None, answers=None, sleep=time.sleep, mono=time.monotonic) -> bool:
-    """box.json's `remote`: the agent answers pairing on this box and can pair a phone now (remote_answers says "ready"), not
-    merely "its unit runs". An agent that started less than REMOTE_START_GRACE seconds ago (every install and update restarts
-    it, and the installer writes box.json right after) is given until then to answer."""
+def remote_ready(state=None, answers=None, sleep=time.sleep, mono=time.monotonic):
+    """box.json's `remote`: True when the agent answers pairing on this box and can pair a phone now (remote_answers says
+    "ready"), not merely when its unit runs; None when it answers but Pi-hole did not answer it just now ("unknown": box.json
+    keeps what it says); else False. An agent that started less than REMOTE_START_GRACE seconds ago (every install and update
+    restarts it, and the installer writes box.json right after) is given until then to answer."""
     answers = answers or remote_answers
-    if answers() == "ready":
-        return True
+    said = answers()
+    if said in ("ready", "unknown"):
+        return True if said == "ready" else None
     info = (state or unit_state)(REMOTE_UNIT)
     if not info or not info["active"] or info["age"] is None or info["restarts"] >= SCHEDULER_CRASHES:
         return False
     until = mono() + REMOTE_START_GRACE - info["age"]
     while mono() < until:
         sleep(1)
-        if answers() == "ready":
-            return True
+        said = answers()
+        if said in ("ready", "unknown"):
+            return True if said == "ready" else None
     return False
 
 
@@ -8179,9 +8300,13 @@ def remote_check(rep: Report, state=None, answers=None) -> None:
         rep.warn("reach from away: the agent runs but does not answer pairing on port %d (another program may hold the port), so "
                  "no phone can pair. See why: sudo journalctl -u %s" % (REMOTE_PORT, REMOTE_UNIT))
     elif said == "unsafe":
-        rep.warn("reach from away: Pi-hole lets programs on this box in without a password (or does not answer), so no phone can "
-                 "pair and nothing passes from away. Set a password; on Pi-hole 6.0 to 6.2: sudo pihole-FTL --config "
-                 "webserver.api.localAPIauth true")
+        rep.warn("reach from away: Pi-hole lets programs on this box in without a password (or has not answered the agent for "
+                 "half an hour), so no phone can pair and nothing passes from away. Set a password; on Pi-hole 6.0 to 6.2: sudo "
+                 "pihole-FTL --config webserver.api.localAPIauth true")
+    elif said == "unknown":
+        rep.warn("reach from away: Pi-hole did not answer the agent just now, so it cannot tell whether a phone may pair (the "
+                 "app is offered what it was offered before). Run the doctor again in a minute; if this stays, see why: sudo "
+                 "journalctl -u %s" % REMOTE_UNIT)
     else:
         try:
             ip = default_route_ipv4()

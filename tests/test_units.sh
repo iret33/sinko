@@ -84,31 +84,34 @@ echo "--- sinko-remote.service starts only a program that has the agent (a relea
 # instead, and a skipped start is not restarted: service_shall_restart() returns false for Restart=always when the result is
 # SERVICE_SKIP_CONDITION (systemd 252 and 257, Debian 12 and 13; seen on both: NRestarts stays 0, the unit stays inactive).
 cond="$(ractive ExecCondition)"
-[[ "$cond" =~ ^ExecCondition=/bin/grep\ -qsF\ \"([^\"]+)\"\ /opt/sinko/bin/sinko$ ]] \
-  || fail "ExecCondition is not a grep of the installed program for the agent's mark: $cond"
+# "+": grep runs without the sandbox's restrictions. With them, one that cannot be set up (226/NAMESPACE, 228/SECCOMP) exits 1 to
+# 254 too, and would stop the agent quietly as "no agent here" instead of failing visibly (seen on systemd 252 and 257).
+grep -qE '^BindPaths=' "$rs" && fail "systemd sets up BindPaths= for a \"+\" command too: a missing path would skip the agent quietly"
+[[ "$cond" =~ ^ExecCondition=\+/bin/grep\ -qsF\ \"([^\"]+)\"\ /opt/sinko/bin/sinko$ ]] \
+  || fail "ExecCondition is not a grep of the installed program for the agent's mark, run outside the sandbox (+): $cond"
 mark="${BASH_REMATCH[1]}"
 [[ "$(grep -cF "$mark" "$REPO/bin/sinko")" == 1 ]] || fail "bin/sinko must hold the mark the unit looks for exactly once (without it the agent never starts): $mark"
 grep -qE '^RestartPreventExitStatus=' "$rs" && fail "the agent's own errors exit with 2 too: RestartPreventExitStatus=2 would stop a real crash from being restarted"
-condition() {  # the unit's own command line, on another file than /opt/sinko/bin/sinko
-  local cmd="${cond#ExecCondition=}"
+condition() {  # the unit's own command line (without systemd's "+"), on another file than /opt/sinko/bin/sinko
+  local cmd="${cond#ExecCondition=+}"
   cmd="${cmd// \/opt\/sinko\/bin\/sinko/ $(printf %q "$1")}"
   [[ -x /bin/grep ]] || cmd="grep${cmd#/bin/grep}"      # a Mac keeps grep in /usr/bin; Debian has /bin/grep (merged /usr or not)
   eval "$cmd"
 }
-skipped() {  # systemd skips the start (it does not fail it) for 1 to 254
+skipped() {  # systemd skips the start (it does not fail it) for 1 to 254; grep says 1 for "not there" and 2 for no file
   local rc=0
   condition "$1" || rc=$?
-  (( rc >= 1 && rc <= 254 )) || fail "the condition on $2 exited with $rc, which is not a skip"
+  [[ "$rc" == "$3" ]] || fail "the condition on $2 exited with $rc, not grep's $3 (127 would be a command line that did not run)"
 }
 COND="$(mktemp -d -t sinko-test.XXXXXX)"
 trap 'rm -rf "$COND" "${WORK:-}"' EXIT
 condition "$REPO/bin/sinko" || fail "the condition refuses this release's own program"
 grep -vF "$mark" "$REPO/bin/sinko" >"$COND/older"
-skipped "$COND/older" "a program without the agent"
-skipped "$COND/missing" "no program at all (uninstalled)"
+skipped "$COND/older" "a program without the agent" 1
+skipped "$COND/missing" "no program at all (uninstalled)" 2
 if git -C "$REPO" cat-file -e v3.3.3:bin/sinko 2>/dev/null; then
   git -C "$REPO" show v3.3.3:bin/sinko >"$COND/sinko-3.3.3"
-  skipped "$COND/sinko-3.3.3" "the program of 3.3.3"
+  skipped "$COND/sinko-3.3.3" "the program of 3.3.3" 1
 else
   echo "    (no tag v3.3.3 in this checkout: 3.3.3's program not tried)"
 fi

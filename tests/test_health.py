@@ -207,6 +207,14 @@ class RemoteAgentDoctorTests(Env):
         self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
         self.assertIn("Pi-hole lets programs on this box in without a password", lines[0])
 
+    def test_pihole_not_answering_the_agent_just_now_is_a_warning_of_its_own(self):
+        # Not "Pi-hole lets programs in": the agent could not ask (FTL restarting, the nightly list refresh), and box.json keeps
+        # what it said.
+        rep, lines, _ = self.remote_lines(self.UP, said="unknown")
+        self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
+        self.assertIn("Pi-hole did not answer the agent just now", lines[0])
+        self.assertNotIn("without a password", lines[0])
+
     def test_an_agent_that_keeps_restarting_is_a_warning_not_something_to_fix(self):
         for info in ({"active": True, "age": 1.0, "pid": 7, "restarts": 40},
                      {"active": False, "age": None, "pid": 0, "restarts": 40}):
