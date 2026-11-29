@@ -74,10 +74,45 @@ for need in NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=
             SystemCallFilter=@system-service UMask=0077; do
   grep -q "^$need\$" "$rs" || fail "sinko-remote.service lacks $need"
 done
-[[ "$(ractive CapabilityBoundingSet)" == "CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH" ]] || fail "the agent keeps more capabilities than binding to the home network's interface and reading Pi-hole's settings need"
+[[ "$(ractive CapabilityBoundingSet)" == "CapabilityBoundingSet=CAP_DAC_READ_SEARCH" ]] || fail "the agent keeps more capabilities than reading Pi-hole's settings needs (it binds to no interface since 3.4.1: no CAP_NET_RAW)"
 [[ "$(ractive RestrictAddressFamilies)" == "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" ]] || fail "the agent's address families changed"
 grep -q '^ReadWritePaths=' "$rs" && fail "the agent writes nothing but its own folder"
 grep -q '^WantedBy=multi-user.target$' "$rs" || fail "the agent cannot be enabled"
+echo "--- sinko-remote.service starts only a program that has the agent (a release from before 3.4.0, put back by a rollback, leaves the unit behind)"
+# The installer of such a release has never heard of this unit, so it stays enabled. Started on a program without the agent it
+# would fail every 10 s for ever (Restart=always, StartLimitIntervalSec=0). An ExecCondition= that exits 1 to 254 skips the start
+# instead, and a skipped start is not restarted: service_shall_restart() returns false for Restart=always when the result is
+# SERVICE_SKIP_CONDITION (systemd 252 and 257, Debian 12 and 13; seen on both: NRestarts stays 0, the unit stays inactive).
+cond="$(ractive ExecCondition)"
+[[ "$cond" =~ ^ExecCondition=/bin/grep\ -qsF\ \"([^\"]+)\"\ /opt/sinko/bin/sinko$ ]] \
+  || fail "ExecCondition is not a grep of the installed program for the agent's mark: $cond"
+mark="${BASH_REMATCH[1]}"
+[[ "$(grep -cF "$mark" "$REPO/bin/sinko")" == 1 ]] || fail "bin/sinko must hold the mark the unit looks for exactly once (without it the agent never starts): $mark"
+grep -qE '^RestartPreventExitStatus=' "$rs" && fail "the agent's own errors exit with 2 too: RestartPreventExitStatus=2 would stop a real crash from being restarted"
+condition() {  # the unit's own command line, on another file than /opt/sinko/bin/sinko
+  local cmd="${cond#ExecCondition=}"
+  cmd="${cmd// \/opt\/sinko\/bin\/sinko/ $(printf %q "$1")}"
+  [[ -x /bin/grep ]] || cmd="grep${cmd#/bin/grep}"      # a Mac keeps grep in /usr/bin; Debian has /bin/grep (merged /usr or not)
+  eval "$cmd"
+}
+skipped() {  # systemd skips the start (it does not fail it) for 1 to 254
+  local rc=0
+  condition "$1" || rc=$?
+  (( rc >= 1 && rc <= 254 )) || fail "the condition on $2 exited with $rc, which is not a skip"
+}
+COND="$(mktemp -d -t sinko-test.XXXXXX)"
+trap 'rm -rf "$COND" "${WORK:-}"' EXIT
+condition "$REPO/bin/sinko" || fail "the condition refuses this release's own program"
+grep -vF "$mark" "$REPO/bin/sinko" >"$COND/older"
+skipped "$COND/older" "a program without the agent"
+skipped "$COND/missing" "no program at all (uninstalled)"
+if git -C "$REPO" cat-file -e v3.3.3:bin/sinko 2>/dev/null; then
+  git -C "$REPO" show v3.3.3:bin/sinko >"$COND/sinko-3.3.3"
+  skipped "$COND/sinko-3.3.3" "the program of 3.3.3"
+else
+  echo "    (no tag v3.3.3 in this checkout: 3.3.3's program not tried)"
+fi
+grep -qE "^# .*SERVICE_SKIP_CONDITION|^# .*not restarted" "$rs" || fail "the unit does not say why Restart=always cannot loop on a skipped start"
 echo "--- sinko-firstboot.service: only while the flag exists, before SSH and the scheduler, after the network, a clean exit is a success"
 fb="$UNITS/sinko-firstboot.service"
 grep -q '^ConditionPathExists=/var/lib/sinko/firstboot$' "$fb" || fail "the first-start unit is not guarded by the flag file"
@@ -92,7 +127,7 @@ grep -q '^Restart=' "$fb" && fail "a restart policy would loop on a box that has
 echo "--- sinko-firstboot.service makes no ordering cycle where ssh is socket-activated (ssh.socket enabled)"
 if command -v systemd-analyze >/dev/null; then
   CYC="$(mktemp -d -t sinko-test.XXXXXX)"
-  trap 'rm -rf "$CYC" "${WORK:-}"' EXIT
+  trap 'rm -rf "$CYC" "${WORK:-}" "${COND:-}"' EXIT
   printf '[Unit]\nDescription=ssh socket\n[Socket]\nListenStream=22\n[Install]\nWantedBy=sockets.target\n' >"$CYC/ssh.socket"
   printf '[Unit]\nDescription=ssh\nAfter=network.target\n[Service]\nExecStart=/bin/true\n' >"$CYC/ssh.service"
   sed -E 's|^(ExecStart=).*|\1/bin/true|' "$fb" >"$CYC/real.service"

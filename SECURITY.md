@@ -40,7 +40,8 @@ who is asked for a password the first time they open the page knows that someone
 A ready-made box also has **no login of any kind** (root is locked, SSH passwords are off, there is no key and no
 support account), so there is no remote support and no back door; the seller and the project cannot connect to it.
 That stays true with *Reach from away*: only the phones the parent pairs at home, signed in, get through, each request
-is encrypted end to end between that phone and the box, and still needs the parent's session for Pi-hole. The relay
+is encrypted end to end between that phone and the box, is accepted once and only within minutes of being made (a restart of
+the box's agent does not let an old one through again), and still needs the parent's session for Pi-hole. The relay
 passes bytes it cannot read; it cannot send anything of its own that the box would accept, and holds no key. A sealed
 image carries no agent key, relay route or paired phone: every box makes its own at its first start.
 

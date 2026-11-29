@@ -54,9 +54,11 @@ class Box(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         self.app = os.path.join(self.tmp, "app")
         self.log_path = os.path.join(self.tmp, "install.log")
+        self.units = os.path.join(self.tmp, "units")          # systemd's units: never the machine's own
         os.makedirs(os.path.join(self.app, "bin"))
+        os.makedirs(self.units)
         env = mock.patch.dict(os.environ, {"SINKO_STATE_DIR": self.state, "SINKO_APP_DIR": self.app,
-                                           "FAKE_LOG": self.log_path})
+                                           "FAKE_LOG": self.log_path, "SINKO_UNIT_DIR": self.units})
         env.start()
         self.addCleanup(env.stop)
         for key in ENV_TO_CLEAR:
@@ -916,6 +918,77 @@ class RollbackTests(Box):
         with open(path, "wb") as fh:
             fh.write(fake_release.build_release(version))
         return path
+
+
+class RemoteUnitTests(Box):
+    """A release from before 3.4.0 has no agent for reaching the box from away, and its installer has never heard of
+    sinko-remote.service: going back to one (`sinko rollback`, `sinko update --ref v3.3.3 --force`) leaves the unit behind,
+    enabled, on a program that has no `sinko remote`. The update engine takes it away once that release is installed."""
+
+    AGENT = {"sinko/systemd/sinko-remote.service": (b"[Unit]\n", 0o644)}
+
+    def setUp(self):
+        super().setUp()
+        self.unit = os.path.join(self.units, "sinko-remote.service")
+        with open(self.unit, "w") as fh:
+            fh.write("[Unit]\n")
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        self.calls = os.path.join(self.tmp, "systemctl.log")
+        with open(os.path.join(fakebin, "systemctl"), "w") as fh:
+            fh.write('#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' % self.calls)
+        os.chmod(os.path.join(fakebin, "systemctl"), 0o755)
+        path = mock.patch.dict(os.environ, {"PATH": fakebin + os.pathsep + os.environ["PATH"]})
+        path.start()
+        self.addCleanup(path.stop)
+
+    def systemctl(self):
+        try:
+            with open(self.calls) as fh:
+                return fh.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_a_release_without_the_agent_installed_on_purpose_takes_its_unit_away(self):
+        self.site.add_release("3.3.3")
+        result = self.updater().update(ref="v3.3.3", force=True)
+        self.assertEqual((result["status"], result["to"]), ("ok", "3.3.3"))
+        self.assertFalse(os.path.exists(self.unit))
+        self.assertEqual(self.systemctl(), ["disable --now sinko-remote.service", "daemon-reload"])
+
+    def test_going_back_to_a_stored_release_without_the_agent_takes_its_unit_away(self):
+        os.makedirs(pb.cache_dir())
+        with open(pb.cache_file("3.3.3"), "wb") as fh:
+            fh.write(fake_release.build_release("3.3.3"))
+        result = self.updater().rollback()
+        self.assertEqual((result["status"], result["to"]), ("ok", "3.3.3"))
+        self.assertEqual(self.installed(), "3.3.3")
+        self.assertFalse(os.path.exists(self.unit))
+        self.assertIn("disable --now sinko-remote.service", self.systemctl())
+
+    def test_a_release_with_the_agent_keeps_it(self):
+        self.publish("3.5.0", extra=self.AGENT)
+        self.site.add_release(CURRENT, extra=self.AGENT)
+        self.assertEqual(self.updater().update()["status"], "ok")
+        with mock.patch.object(pb, "VERSION", "3.5.0"):
+            self.assertEqual(self.updater().rollback()["status"], "ok")
+        self.assertTrue(os.path.exists(self.unit))
+        self.assertEqual(self.systemctl(), [])
+
+    def test_an_installer_that_failed_changes_nothing_of_it(self):
+        # What is installed then is not known: the version put back after it ships the unit and keeps it running.
+        self.publish("3.5.0", install_ok=False)
+        self.site.add_release(CURRENT, extra=self.AGENT)
+        result = self.updater().update()
+        self.assertEqual((result["status"], result["rolledBack"]), ("failed", True))
+        self.assertTrue(os.path.exists(self.unit))
+        self.assertEqual(self.systemctl(), [])
+
+    def test_a_box_without_the_unit_is_left_alone(self):
+        os.unlink(self.unit)                                  # installed with SINKO_REMOTE=0
+        self.site.add_release("3.3.3")
+        self.assertEqual(self.updater().update(ref="v3.3.3", force=True)["status"], "ok")
+        self.assertEqual(self.systemctl(), [])
 
 
 class BranchPathTests(Box):

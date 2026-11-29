@@ -551,25 +551,61 @@ The design and the protocol are the Sinko app's (`REMOTE-ACCESS.md` and `proposa
 is checked byte for byte by `tests/test_remote.py`. The relay's code is in the app's repository too (`relay/server.mts`).
 
 * **Agent:** `sinko remote`, run by `sinko-remote.service` (installed and started by the installer unless `SINKO_REMOTE=0`;
-  `seal` requires it enabled). `/pb/box.json` says `"remote": {"v": 1, "port": 8790}` while the unit runs, else `null`; the app
-  offers *Reach from away* only then. `api` does not change for it (it is box.json, not pb-state).
-* **Pairing (home):** HTTP on port 8790, bound to the home network's interface (`SO_BINDTODEVICE` on Pi-hole's `dns.interface`, else
-  the default route's), answering private, link-local and loopback addresses only. `POST /remote/v1/pair` (`sid` header,
+  `seal` requires it enabled). `/pb/box.json` says `"remote": {"v": 1, "port": 8790}` while the agent answers pairing on the box
+  and can pair a phone, else `null`; the app offers *Reach from away* only then, and the page shows its list of phones only then.
+  Since 3.4.1 that is asked, not assumed from the unit running (3.4.0's box.json offered pairing on a box that refused every
+  connection to port 8790): `GET /remote/v1/ready` on 127.0.0.1, answered to the box itself only, `{"v":1,"pairing":<Pi-hole wants
+  a password>}`. An agent that started less than 20 s ago (every install and update restarts it, and the installer writes
+  box.json right after) is given until then. `api` does not change for it (it is box.json, not pb-state). The relay connection is
+  started first and runs apart from pairing: nothing that happens to pairing at home (its port taken by another program) cuts
+  the paired phones off from away. `sudo sinko doctor` has a line for it where its unit is installed: whether it runs, answers
+  pairing and can pair, and the address the app pairs at (box.json's, and its interface); a warning when not, never something to
+  fix: it is optional.
+* **Going back to a release without the agent** (before 3.4.0: `sinko rollback`, `sinko update --ref v3.3.3 --force`, an update
+  that failed and was put back): that release's installer has never heard of the unit, which stays enabled. The unit starts only
+  a program that has the agent: `ExecCondition=/bin/grep -qsF "<REMOTE_AGENT_MARK>" /opt/sinko/bin/sinko` exits 1 for an older
+  program and 2 for none, and systemd skips the start for 1 to 254 without counting it as a failure. `Restart=always` does not
+  restart a skipped start (`service_shall_restart()` leaves out `SERVICE_SKIP_CONDITION` in systemd 252 and 257, Debian 12 and
+  13; checked on both, `NRestarts` stays 0). The update engine of 3.4.1 and later also removes the unit (`disable --now`, the
+  file, `daemon-reload`) once the installer of a release that ships no `systemd/sinko-remote.service` has succeeded. A box that
+  goes back straight from 3.4.0 keeps 3.4.0's unit, which has neither: it restarts every 10 s until the box updates to a release
+  with the agent (a pinned box never does; `sudo systemctl disable --now sinko-remote` stops it).
+* **The paired phones** are in `/etc/sinko/remote/phones.json`, which `sudo sinko remote --forget-all` changes from a process of
+  its own: the agent reads the file again whenever it changed (inode, time of change, size), so a forgotten phone is refused from
+  its next request on, and its relay connection follows the phones within 30 s (its look at pb-remote). Every change of the file (pair,
+  remove, `lastUsed`, forget all) is made under an `flock` on `phones.lock` in the same folder, reading the file inside it, so
+  no process writes back a list another has just changed.
+* **Pairing (home):** HTTP on port 8790 of every IPv4 interface, answering private, link-local and loopback addresses only, with
+  the parent's session. 3.4.0 tied it to one interface (`SO_BINDTODEVICE` on Pi-hole's `dns.interface`, which the installer writes
+  once and nothing corrects): when that interface was out of date or gone, or on a board on the cable and Wi-Fi at once (Linux
+  answers for each of its addresses on every interface, so the phone's packets can come in on the other one), every pairing was
+  refused while box.json offered it, and nothing in the agent can see that. The app pairs at the box's private IPv4 address, the
+  one it reaches Pi-hole at, so a port that answers wherever Pi-hole does is what it needs. A port that another program holds is
+  tried again every minute. `POST /remote/v1/pair` (`sid` header,
   `{"v":1,"phoneKey":<base64 32>,"name":<≤40>}` → `{"v":1,"boxKey","route"}`), `POST /remote/v1/unpair` (`{"v":1,"phoneKey"}` or
-  `{"v":1,"id"}`), `GET /remote/v1/phones` (no keys). The session is checked with `GET /api/auth` on 127.0.0.1. At most 5 pairing
-  tries a minute and 10 phones (an 11th is 409 `too_many_phones`); a body over 4 KiB is 413. No CORS: only the app asks here.
+  `{"v":1,"id"}`), `GET /remote/v1/phones` (no keys). The session is checked with `GET /api/auth` on 127.0.0.1, then (each time)
+  whether Pi-hole wants a password at all (below). At most 5 pairing tries a minute and 10 phones (an 11th is 409
+  `too_many_phones`); a body over 4 KiB is 413. A connection silent for 10 s is closed, and at most 16 are served at once (one
+  more is closed at once). No CORS: only the app asks here.
 * **From away:** while a phone is paired, one WebSocket to `<relay>/v1/box`, hello `{"route","secret"}`, reconnect 5 s doubling to
-  5 min with jitter, a link quiet for 75 s is dropped (the relay pings every 30 s). Each binary frame `[16-byte id][0x01|Noise
+  5 min with jitter, a link quiet for 75 s is dropped (the relay pings every 30 s). A text message from the relay that cannot be read
+  is ignored, and anything unexpected ends that one connection only (made again after the back-off). Each binary frame `[16-byte id][0x01|Noise
   message 1]` → `Noise_IK_25519_ChaChaPoly_SHA256`, prologue `sinko-remote/1`, one handshake per request. Not readable → clear
-  `[0x02]{"e":"damaged"}`; an unknown phone → `{"v":1,"e":"unknown"}` inside message 2; `|ts - now| > 300` or message 1's ephemeral
-  key seen in the last 600 s → `{"v":1,"e":"stale","now"}` inside. More than 4 at once → clear `busy`. Passed to Pi-hole: `/api/` and
+  `[0x02]{"e":"damaged"}`; an unknown phone → `{"v":1,"e":"unknown"}` inside message 2; `|ts - now| > 300`, `ts` before the agent
+  started, or message 1's ephemeral key seen in the last 600 s → `{"v":1,"e":"stale","now"}` inside, with nothing written. The
+  ephemeral keys live in the agent's memory only: the start rule is what keeps a relay from playing a request again after a restart
+  (every install and update restarts the agent). The start is counted back from now on the monotonic clock, so it moves with the
+  box's clock when that is set (a board without a battery-backed clock boots with an old time); `now` in that answer is never
+  before the start, so the app's one retry with it passes. More than 4 at once → clear `busy`. Passed to Pi-hole: `/api/` and
   `/pb/` paths (no dot segments, no escaped dots, slashes or backslashes), GET POST PUT PATCH DELETE, the headers `sid`,
   `content-type`, `accept`; back: status, `date`, `content-type`, `content-disposition` and the body (never `Set-Cookie`). An answer
   whose frame would pass 8 MiB (the relay's limit) is a 502 inside. `POST /remote/v1/unpair` from away removes the phone that sent it
   (from the handshake, never a key in the body), with the parent's session, and its answer goes out before the link closes.
 * **Pi-hole must want a password from 127.0.0.1.** Every relayed request reaches Pi-hole from the box itself. The agent asks
-  `GET /api/auth` without a session (cached a minute): when Pi-hole says `valid` (no password, or `webserver.api.localAPIauth` false
-  on Pi-hole 6.0–6.2) nothing is passed on (503 `remote_unsafe` inside) and no phone can pair. FTL's sign-in rate limit counts per
+  `GET /api/auth` without a session: when Pi-hole says `valid` (no password, or `webserver.api.localAPIauth` false on Pi-hole
+  6.0–6.2) nothing is passed on (503 `remote_unsafe` inside) and no phone can pair. Requests from away (only paired phones can send
+  any) trust the answer for a minute; pairing, the list and unpairing ask each time, after the session check, so a password removed
+  a moment ago never lets a made-up session pair a phone. FTL's sign-in rate limit counts per
   address, so wrong passwords from away (only paired phones can send any) slow down every sign-in from away.
 * **The crypto** is in `bin/sinko` with the standard library only (no new dependency): X25519 (RFC 7748, the ladder swaps by
   arithmetic), ChaCha20-Poly1305 (RFC 8439; ChaCha20 runs 4096 blocks at once in big-integer lanes: about 12 MB/s on a laptop, a
@@ -668,7 +704,8 @@ accepted, and it is why every key must be known to both sides in the release tha
 
 **`/pb/box.json`** (written by the box program as root, mode 644, atomically; read by the page and the app without signing in):
 `{"v":1,"api":1,"version":"3.2.0","boxId":"<32 hex>","hostname":"sinko","ip":"192.168.1.50","tz":"Asia/Bahrain","utcOffset":"+03:00","counter":true,"mdns":true,"remote":{"v":1,"port":8790},"at":1790000000}`
-(`remote` since 3.4: the agent for reaching the box from away runs, else `null`; see *Reaching the box from away*).
+(`remote` since 3.4: the agent for reaching the box from away answers pairing and can pair a phone, else `null`; see *Reaching
+the box from away*).
 `api`, `boxId` and `hostname` are additions of 3.2, so `v` stays 1, and a reader treats each as absent when it is missing or
 malformed (`parseBoxInfo` gives 0 or ''). `api` is the app's contract number (*Shared state*). `boxId` is the box's own random
 number (`/var/lib/sinko/box-id`), so the app knows the box again after its address changed. `hostname` is the system's host
