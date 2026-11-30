@@ -3,6 +3,46 @@
 All notable changes to Sinko. Versions follow [Semantic Versioning](https://semver.org); the newest release is at the top.
 Boxes learn about a release from this repository's GitHub releases, whose notes are the section of this file.
 
+## [3.4.2] - 2026-12-01
+
+### Fixed
+- **Pairing is much harder to block from a device at home.** The tries to pair were shared by every device at
+  home, so a device (or a web page opened at home) that kept sending made-up pairings could hold the parent at "Too many
+  tries" for as long as it went on. Tries are now counted for each address on the home network (5 a minute each); once 20
+  have failed in a minute, only the addresses whose own tries failed in that minute have to wait. The box takes a
+  pairing only when it comes the way the app sends it, which a web page cannot do. A device that keeps many connections open
+  to the pairing port now gives way to a new connection instead of shutting it out, and a request with oversized headers is
+  refused instead of taking megabytes of the box's memory. In our tests, pairing got through every time while a device with
+  four addresses tried each of these ways to block it; a device that uses fifteen or more addresses at once can still shut
+  pairing out for as long as it goes on. When Pi-hole on the box does not answer, pairing now says so, instead of answering
+  as if the parent's session had ended.
+- **A copy of a message sent from away is now refused after a power cut too.** 3.4.1 left a gap: the box has no clock battery,
+  and after a power cut a message made shortly before it could be handed to the box once more by someone who kept a copy. The
+  box now writes down the time of the latest message from away that it carried out (at most once a minute; the time only, not
+  which phone sent it or what it asked) and refuses every message up to it after it starts again, however long the power was
+  off, as long as the clock the box starts with is less than two hours behind. Left open: a message from the last minute
+  before a restart that the box had not written down yet. If a power cut leaves the box's clock more than five minutes behind
+  the last message it wrote down, reaching it from away waits until the box has set its clock from the internet, which it
+  does as soon as it is online. In the rare case that the box's clock had run ahead while phones used it and is then put
+  right, reaching it from away can wait up to two hours after its next restart.
+- **From away, the app is told when Pi-hole on the box did not answer.** It said "The box needs a password before it can be
+  reached from away", which was not the reason. The box's log (`sudo journalctl -u sinko-remote`, where `sudo sinko doctor`
+  points) now says when Pi-hole stops answering the box and when it answers again.
+- **An update from 3.4.0 no longer hides "Turn on for this phone" in the app for a few minutes.** While it was installed, the
+  box could not ask 3.4.0's part for reaching it from away whether it could pair, and said it could not. It now keeps what it
+  said, for up to ten minutes, until the new version has started.
+- **One moment in which Pi-hole did not answer no longer counts as half an hour.** The box stops offering pairing when Pi-hole
+  has not answered for half an hour. It counted from Pi-hole's last answer, which can be long before when nothing asked, so a
+  single moment could take the offer away until the box's next check (up to five minutes). It now counts from the first
+  question Pi-hole did not answer.
+- **The box's connection to Sinko's relay follows the paired phones more reliably.** An unexpected error no longer stops the
+  box from looking at the phones every 30 seconds (after it, forgetting every phone no longer closed the connection, and the
+  page's Remove buttons were ignored until a restart). `sudo sinko remote --forget-all` at an unlucky moment no longer leaves
+  the connection open for up to an hour, and a phone paired just as the last one was removed no longer makes the box skip its
+  pause before it connects again.
+- Smaller fixes for reaching the box from away: a slow answer from Pi-hole about its password is no longer trusted for longer
+  than a quick one, and box.json keeps its `remote` only when it is exactly what the box writes.
+
 ## [3.4.1] - 2026-11-30
 
 ### Fixed
