@@ -78,15 +78,16 @@ done
 [[ "$(ractive RestrictAddressFamilies)" == "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" ]] || fail "the agent's address families changed"
 grep -q '^ReadWritePaths=' "$rs" && fail "the agent writes nothing but its own folder"
 grep -q '^WantedBy=multi-user.target$' "$rs" || fail "the agent cannot be enabled"
-echo "--- sinko-remote.service starts only a program that has the agent (a release from before 3.4.0, put back by a rollback, leaves the unit behind)"
+echo "--- sinko-remote.service starts only a program that has the agent (a release from before 3.4.0, put back by the curl installer or by 3.3.x's engine, leaves the unit behind)"
 # The installer of such a release has never heard of this unit, so it stays enabled. Started on a program without the agent it
 # would fail every 10 s for ever (Restart=always, StartLimitIntervalSec=0). An ExecCondition= that exits 1 to 254 skips the start
-# instead, and a skipped start is not restarted: service_shall_restart() returns false for Restart=always when the result is
-# SERVICE_SKIP_CONDITION (systemd 252 and 257, Debian 12 and 13; seen on both: NRestarts stays 0, the unit stays inactive).
+# instead, and from systemd 251 on a skipped start is not restarted: service_shall_restart() returns false for Restart=always when
+# the result is SERVICE_SKIP_CONDITION (seen on 252 and 257, Debian 12 and 13: NRestarts stays 0, the unit stays inactive). On 247
+# to 250 (Debian 11, Ubuntu 22.04; systemd's NEWS for 251) it is restarted every 10 s until the unit is removed or disabled.
 cond="$(ractive ExecCondition)"
 # "+": grep runs without the sandbox's restrictions. With them, one that cannot be set up (226/NAMESPACE, 228/SECCOMP) exits 1 to
 # 254 too, and would stop the agent quietly as "no agent here" instead of failing visibly (seen on systemd 252 and 257).
-grep -qE '^BindPaths=' "$rs" && fail "systemd sets up BindPaths= for a \"+\" command too: a missing path would skip the agent quietly"
+grep -qE '^(BindPaths|BindReadOnlyPaths)=' "$rs" && fail "systemd sets up BindPaths= and BindReadOnlyPaths= for a \"+\" command too: a missing path would skip the agent quietly"
 [[ "$cond" =~ ^ExecCondition=\+/bin/grep\ -qsF\ \"([^\"]+)\"\ /opt/sinko/bin/sinko$ ]] \
   || fail "ExecCondition is not a grep of the installed program for the agent's mark, run outside the sandbox (+): $cond"
 mark="${BASH_REMATCH[1]}"

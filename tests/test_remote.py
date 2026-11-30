@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import json
 import logging
+import math
 import os
 import select
 import socket
@@ -242,6 +243,15 @@ class Recorder(http.server.ThreadingHTTPServer):
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
 
+def clear_tries(agent):
+    """The pairing tries of the last minute forgotten, from every address."""
+    agent.pair_tries.clear()
+    agent.pair_tries_from.clear()
+
+
+JSON = {"Content-Type": "application/json"}
+
+
 class AgentCase(unittest.TestCase):
     NOW = 1795790000.0
 
@@ -306,7 +316,7 @@ class Pairing(AgentCase):
 
     def test_no_session_or_a_wrong_one_is_refused_and_nothing_is_stored(self):
         for sid in ("", "nope", None, 12, "a\r\nb"):
-            self.agent.pair_tries.clear()
+            clear_tries(self.agent)
             _, status, answer = self.pair(sid=sid if sid is not None else "")
             self.assertEqual(status, 401, sid)
             self.assertEqual(answer["error"]["key"], "unauthorized")
@@ -328,7 +338,7 @@ class Pairing(AgentCase):
         self.assertEqual(status, 200)
         self.assertTrue(self.agent.guarded(), "the answer the agent keeps for requests from away")
         self.pihole.pwhash = ""
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         _, status, _ = self.pair(sid="made-up")
         self.assertEqual(status, 401)
         self.assertEqual(len(self.agent.store.phones()), 1)
@@ -373,24 +383,38 @@ class Pairing(AgentCase):
             self.assertEqual(agent.phone_list("made-up")[0], 401, "a password removed is seen at once")
         self.assertEqual([r.levelname for r in logs.records], ["WARNING", "INFO", "WARNING"])
 
-    def test_at_most_five_tries_a_minute(self):
+    def test_at_most_five_tries_a_minute_from_one_address_and_twenty_failed_from_all(self):
+        def pair(who, sid=None):
+            return self.agent.pair(self.sid if sid is None else sid, {"v": 1, "phoneKey": Phone().key_b64}, who)[0]
         for _ in range(5):
-            self.assertEqual(self.pair(sid="wrong")[1], 401)
-        self.assertEqual(self.pair()[1], 429, "the sixth try in a minute is refused, even with a good session")
-        self.agent.pair_tries[0] -= 61
-        self.assertEqual(self.pair()[1], 200)
+            self.assertEqual(pair("192.168.1.66", "wrong"), 401)
+        self.assertEqual(pair("192.168.1.66"), 429, "the sixth try in a minute from one address is refused, even with a good session")
+        # 3.4.0 counted every address together: a device sending made-up pairings (no Pi-hole call) kept the parent out.
+        self.assertEqual(pair("192.168.1.20"), 200, "another address still pairs")
+        for n in range(15):                                # 20 failed in all, from addresses that each stay within their five
+            self.assertEqual(pair("192.168.1.%d" % (100 + n // 4), "wrong"), 401)
+        self.assertEqual(pair("192.168.1.103", "wrong"), 429, "an address that failed is held back once twenty have failed")
+        self.assertEqual(pair("192.168.1.103"), 429, "also with a good session")
+        self.assertEqual(pair("192.168.1.30"), 200, "an address that has not failed (the parent's phone) is never held back")
+        self.assertEqual(pair("192.168.1.20"), 200)
+        self.agent.pair_tries = type(self.agent.pair_tries)((t - 61, w) for t, w in self.agent.pair_tries)
+        for tries in self.agent.pair_tries_from.values():
+            for i in range(len(tries)):
+                tries[i] -= 61
+        self.assertEqual(pair("192.168.1.66"), 200, "a minute later")
+        self.assertEqual(list(self.agent.pair_tries_from), ["192.168.1.66"], "addresses with no try in the last minute are forgotten")
 
     def test_at_most_ten_phones(self):
         phones = []
         for i in range(10):
-            self.agent.pair_tries.clear()
+            clear_tries(self.agent)
             p, status, _ = self.pair(name="phone %d" % i)
             self.assertEqual(status, 200)
             phones.append(p)
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         _, status, answer = self.pair()
         self.assertEqual((status, answer["error"]["key"]), (409, "too_many_phones"))
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         self.assertEqual(self.pair(phones[3])[1], 200, "a phone that is paired already can pair again")
         self.assertEqual(len(self.agent.store.phones()), 10)
 
@@ -399,7 +423,7 @@ class Pairing(AgentCase):
                      {"v": 1, "phoneKey": base64.b64encode(os.urandom(31)).decode()},
                      {"v": 1, "phoneKey": base64.b64encode(bytes(32)).decode()},            # a key of small order
                      {"v": 1, "phoneKey": Phone().key_b64, "name": 5}):
-            self.agent.pair_tries.clear()
+            clear_tries(self.agent)
             self.assertEqual(self.agent.pair(self.sid, body)[0], 400, body)
         self.assertEqual(self.agent.store.phones(), [])
 
@@ -411,7 +435,7 @@ class Pairing(AgentCase):
 
     def test_the_list_has_no_keys_and_a_phone_is_removed_by_its_id_or_its_key(self):
         a, _, _ = self.pair(name="A")
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         b, _, _ = self.pair(name="B")
         status, answer = self.agent.phone_list(self.sid)
         self.assertEqual(status, 200)
@@ -510,7 +534,7 @@ class FromAway(AgentCase):
         self.assertEqual(json.loads(base64.b64decode(answer["b"]))["error"]["key"], "remote_unsafe")
 
     def test_unpairing_from_away_removes_the_phone_that_asked_and_needs_the_session(self):
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         other, _, _ = self.pair(name="other")
         body = json.dumps({"v": 1, "phoneKey": other.key_b64}).encode()
         answer, _ = self.ask(self.phone, m="POST", p="/remote/v1/unpair", body=body)
@@ -651,7 +675,7 @@ class ThePhonesFileChangedByAnotherProcess(AgentCase):
         self.now += 3600                                     # when the agent would note again when the phone was last used
         self.assertEqual(self.ask(lost, p="/api/groups", headers={"sid": self.sid})[0], {"v": 1, "e": "unknown"})
         self.assertEqual(self.on_disk(), [])
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         self.pair(name="new phone")
         self.assertEqual(self.on_disk(), ["new phone"], "a pairing does not bring the forgotten phone back")
         self.agent.mirror_once()
@@ -768,7 +792,7 @@ class PageCopy(AgentCase):
 
     def test_the_page_removes_a_phone_by_its_id(self):
         a, _, _ = self.pair(name="A")
-        self.agent.pair_tries.clear()
+        clear_tries(self.agent)
         b, _, _ = self.pair(name="B")
         self.agent.mirror_once()
         _, j = self.group()
@@ -829,7 +853,7 @@ class PageCopy(AgentCase):
         port = self.pihole.box_info["remote"]["port"]
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("POST", "/remote/v1/pair", body=json.dumps({"v": 1, "phoneKey": Phone().key_b64, "name": "mock"}),
-                     headers={"sid": self.sid})
+                     headers={"sid": self.sid, **JSON})
         self.assertEqual(conn.getresponse().status, 200)
         conn.close()
         agent._mirror_wake.set()
@@ -852,8 +876,10 @@ class HttpServer(AgentCase):
         self.port = self.server.server_address[1]
 
     def call(self, method, path, body=None, headers=None):
+        """As the app asks: a body goes as JSON, with its type."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request(method, path, body=None if body is None else json.dumps(body), headers=headers or {})
+        conn.request(method, path, body=None if body is None else json.dumps(body),
+                     headers={**(JSON if body is not None else {}), **(headers or {})})
         r = conn.getresponse()
         data = r.read()
         conn.close()
@@ -888,7 +914,7 @@ class HttpServer(AgentCase):
 
     def test_a_big_body_is_refused(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request("POST", "/remote/v1/pair", body=b"x" * 5000, headers={"sid": self.sid})
+        conn.request("POST", "/remote/v1/pair", body=b"x" * 5000, headers={"sid": self.sid, **JSON})
         self.assertEqual(conn.getresponse().status, 413)
         conn.close()
 
@@ -934,13 +960,25 @@ class HttpServer(AgentCase):
         self.assertEqual(self.server.RequestHandlerClass.timeout, pb.REMOTE_PAIR_TIMEOUT)
         server = Peers(self, self.agent, timeout=2.0, connections=2)
         idle = [server.connect("192.168.1.%d" % n) for n in (50, 51)]
+        time.sleep(0.2)
         third = server.connect("192.168.1.52")
-        self.assertEqual(closed_by_server([third], 1.0), [third], "over the limit: closed at once")
+        self.assertEqual(closed_by_server(idle + [third], 1.0), [idle[0]], "over the limit: the one that waited longest makes way")
         started = time.monotonic()
-        self.assertEqual(closed_by_server(idle, 5.0), idle, "silent until the deadline: closed")
+        self.assertEqual(closed_by_server([idle[1], third], 5.0), [idle[1], third], "silent until the deadline: closed")
         self.assertLess(time.monotonic() - started, 4.0)
         self.assertEqual(server.call("192.168.1.52", "GET", "/remote/v1/phones", headers={"sid": self.sid}), 200,
                          "the places are free again")
+
+
+def read_text(path):
+    with open(path) as fh:
+        return fh.read()
+
+
+def server_busy(server):
+    """For each place taken, 1 when its request has arrived."""
+    with server._held_lock:
+        return [1 if p[1] is None else 0 for p in server._places.values() if not p[2]]
 
 
 def closed_by_server(socks, wait):
@@ -991,7 +1029,8 @@ class Peers(pb.RemoteServer):
         try:
             if conn.sock is None:
                 conn.sock = self.connect(peer)
-            conn.request(method, path, body=None if body is None else json.dumps(body), headers=headers or {})
+            conn.request(method, path, body=None if body is None else json.dumps(body),
+                         headers={**(JSON if body is not None else {}), **(headers or {})})
             r = conn.getresponse()
             r.read()
             return r.status
@@ -1000,7 +1039,7 @@ class Peers(pb.RemoteServer):
                 conn.close()
 
 
-class AHomeDeviceCannotHoldPairing(AgentCase):
+class AHomeAddressCannotHoldPairing(AgentCase):
     """3.4.1's first cut timed out each read of a request, not the request, and counted every connection alike: a device at home
     that sent a byte every few seconds on 16 connections (or reconnected as soon as one was closed) shut out every pairing, and
     the box's own question for box.json, which then said `remote: null`. A request now has a deadline counted from when its
@@ -1013,11 +1052,11 @@ class AHomeDeviceCannotHoldPairing(AgentCase):
         self.port = self.server.server_address[1]
 
     def pair_from(self, peer, server=None):
-        self.agent.pair_tries.clear()                      # the five tries a minute are not under test here
+        clear_tries(self.agent)                      # the five tries a minute are not under test here
         return (server or self.server).call(peer, "POST", "/remote/v1/pair", {"v": 1, "phoneKey": Phone().key_b64},
                                             {"sid": self.sid})
 
-    def test_one_device_at_home_gets_four_connections_at_most_and_the_others_still_pair(self):
+    def test_one_address_at_home_gets_four_connections_at_most_and_the_others_still_pair(self):
         held = [self.server.connect("192.168.1.66") for _ in range(6)]
         self.assertEqual(closed_by_server(held, 1.0), held[4:], "four kept, the fifth and sixth from the same address closed at once")
         self.assertEqual(self.pair_from("192.168.1.20"), 200, "another device pairs")
@@ -1053,8 +1092,9 @@ class AHomeDeviceCannotHoldPairing(AgentCase):
     def test_the_box_itself_is_answered_while_the_home_network_holds_every_place(self):
         held = [self.server.connect("192.168.1.%d" % (50 + i // 4)) for i in range(16)]       # four addresses, four each
         self.assertEqual(closed_by_server(held, 1.0), [], "the home network's sixteen places")
+        self.assertEqual(self.server.held(), {"192.168.1.%d" % (50 + i): 4 for i in range(4)})
         extra = self.server.connect("192.168.1.99")
-        self.assertEqual(closed_by_server([extra], 1.0), [extra], "a seventeenth is closed at once")
+        self.assertEqual(closed_by_server(held + [extra], 1.0), [held[0]], "a seventeenth takes the place of the one that waited longest")
         self.assertEqual(pb.remote_answers(self.port), "ready", "box.json's question is never counted")
         self.assertTrue(pb.remote_ready(state=lambda name: {"active": True, "age": 3600.0, "pid": 7, "restarts": 0},
                                         answers=lambda: pb.remote_answers(self.port)))
@@ -1064,6 +1104,191 @@ class AHomeDeviceCannotHoldPairing(AgentCase):
         self.assertEqual(closed_by_server(own, 1.0), [])
         self.assertEqual(pb.remote_answers(self.port), "ready")
         self.assertEqual(self.pair_from("192.168.1.20"), 200)
+
+    def test_kept_open_connections_from_four_addresses_with_a_cheap_request_now_and_then_do_not_shut_pairing_out(self):
+        # 3.4.1: four addresses holding the sixteen places, each connection kept open with a request every few seconds (no
+        # session: no Pi-hole call), let 0 of 20 pairings through. A new connection now takes the place of the one that has waited
+        # longest for its next request; the device's own reconnects take places of its own connections back.
+        server = Peers(self, self.agent, timeout=2.0)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        def hold(peer):
+            while not stop.is_set():
+                conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    conn.sock = server.connect(peer)
+                    while not stop.is_set():
+                        conn.request("GET", "/remote/v1/phones")
+                        conn.getresponse().read()
+                        stop.wait(0.3)
+                except (OSError, http.client.HTTPException):
+                    pass                                   # closed for another: connect again at once
+                finally:
+                    conn.close()
+        for i in range(16):
+            threading.Thread(target=hold, args=("192.168.1.%d" % (50 + i // 4),), daemon=True).start()
+        deadline = time.monotonic() + 5
+        while sum(server.held().values()) < 16 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(sum(server.held().values()), 16, "the device holds every place")
+        got = [self.pair_from("192.168.1.20", server) for _ in range(10)]
+        self.assertEqual(got, [200] * 10, "every pairing gets through")
+        self.assertEqual(pb.remote_answers(server.server_address[1]), "ready")
+
+    def test_a_connection_whose_request_has_arrived_is_never_closed_for_another(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real = self.agent.phone_list
+
+        def slow(sid):                                     # Pi-hole is slow to answer: every request is in hand meanwhile
+            release.wait(10)
+            return real(sid)
+        real_pair = self.agent.pair
+
+        def slow_pair(*a):
+            release.wait(10)
+            return real_pair(*a)
+        self.agent.phone_list, self.agent.pair = slow, slow_pair
+        held = []
+        body = json.dumps({"v": 1, "phoneKey": Phone().key_b64}).encode()
+        for i in range(16):                                # half of them a list, half a pairing with its body
+            s = self.server.connect("192.168.1.%d" % (50 + i // 4))
+            if i % 2:
+                s.sendall(b"POST /remote/v1/pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                          b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            else:
+                s.sendall(b"GET /remote/v1/phones HTTP/1.1\r\nHost: x\r\n\r\n")
+            held.append(s)
+        deadline = time.monotonic() + 5
+        while sum(server_busy(self.server)) < 16 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        extra = self.server.connect("192.168.1.99")
+        self.assertEqual(closed_by_server(held + [extra], 1.0), [extra], "no place waits for a request: the new one is closed")
+
+    def test_a_device_with_four_addresses_holding_bodies_back_or_reconnecting_at_once_does_not_shut_pairing_out(self):
+        # Found by the review of 3.4.2's first cut: four addresses whose connections send headers and hold the body back (then
+        # connect again at the deadline), or connect again the moment they are closed, shut every pairing out while the
+        # connection that waited longest was taken for a new one whatever its address.
+        for style in ("body", "storm"):
+            server = Peers(self, self.agent, timeout=2.0)
+            stop = threading.Event()
+
+            def hold(peer):
+                while not stop.is_set():
+                    try:
+                        s = server.connect(peer)
+                        if style == "body":
+                            s.sendall(b"POST /remote/v1/pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                                      b"Content-Length: 50\r\n\r\n{")
+                        s.recv(1024)                       # until it is closed
+                        s.close()
+                    except OSError:
+                        pass
+            for i in range(16):
+                threading.Thread(target=hold, args=("192.168.1.%d" % (50 + i // 4),), daemon=True).start()
+            deadline = time.monotonic() + 5
+            while sum(server.held().values()) < 16 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            got = []
+            for _ in range(5):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.sock = server.connect("192.168.1.20")
+                    time.sleep(0.05)                       # a phone on Wi-Fi: its request comes a moment after it connected
+                    clear_tries(self.agent)
+                    conn.request("POST", "/remote/v1/pair", body=json.dumps({"v": 1, "phoneKey": Phone().key_b64}),
+                                 headers={"sid": self.sid, **JSON})
+                    r = conn.getresponse()
+                    r.read()
+                    got.append(r.status)
+                except (OSError, http.client.HTTPException) as err:
+                    got.append(type(err).__name__)
+                finally:
+                    conn.close()
+            stop.set()
+            self.assertEqual(got, [200] * 5, style)
+            for p in self.agent.store.phones():
+                self.agent.remove_phone(p["key"], sync=False)
+
+    def test_a_request_with_too_many_header_bytes_is_refused_and_its_place_given_back(self):
+        # Python reads up to 100 header lines of 64 KiB: about 6 MiB of headers, tens of MiB of memory, for one request.
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=10)
+        conn.sock = self.server.connect("192.168.1.66")
+        conn.putrequest("GET", "/remote/v1/phones")
+        for n in range(3):
+            conn.putheader("X-Pad-%d" % n, "a" * 6000)
+        conn.endheaders()
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 431)
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=10)
+        conn.sock = self.server.connect("192.168.1.66")
+        conn.putrequest("GET", "/remote/v1/phones")
+        conn.putheader("sid", self.sid)
+        conn.putheader("X-Pad", "a" * 12000)            # under the limit, with the request line and the other headers
+        conn.endheaders()
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 200, "a request under the limit is answered")
+        deadline = time.monotonic() + 3
+        while self.server.held() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.server.held(), {})
+
+    def test_the_place_is_given_back_when_no_thread_can_start_for_the_connection(self):
+        real = threading.Thread.start
+        def start(thread):
+            if thread.name.startswith("Thread-") and "process_request_thread" in repr(getattr(thread, "_target", None)):
+                raise RuntimeError("can't start new thread")
+            return real(thread)
+        with unittest.mock.patch.object(threading.Thread, "start", start), self.assertLogs(pb.log, logging.ERROR) as logs:
+            s = self.server.connect("192.168.1.66")
+            self.assertEqual(closed_by_server([s], 2.0), [s], "closed")
+        self.assertIn("can't start new thread", logs.output[0])
+        self.assertNotIn("192.168", "\n".join(logs.output), "no address in the journal")
+        self.assertEqual(self.server.held(), {}, "and its place given back")
+        self.assertEqual(self.pair_from("192.168.1.66"), 200)
+
+    def test_a_failure_on_the_box_itself_reaches_the_journal_without_an_address(self):
+        import errno
+        def full(*a, **kw):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with unittest.mock.patch.object(pb, "atomic_write", full), self.assertLogs(pb.log, logging.ERROR) as logs:
+            try:
+                self.assertNotEqual(self.pair_from("192.168.1.66"), 200)
+            except (OSError, http.client.HTTPException):
+                pass                                       # no answer: the failure is in the journal
+            deadline = time.monotonic() + 3
+            while not logs.records and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.assertIn("No space left", "\n".join(logs.output))
+        self.assertNotIn("192.168", "\n".join(logs.output))
+
+    def test_an_answer_that_is_not_read_is_given_up_at_the_deadline_and_its_place_given_back(self):
+        server = Peers(self, self.agent, timeout=1.5)
+        s = server.connect("192.168.1.66")
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        def flood():                                       # requests pipelined, the answers never read
+            s.settimeout(0.5)
+            while not stop.is_set():
+                try:
+                    s.send(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n" * 64)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+        threading.Thread(target=flood, daemon=True).start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not server.held():
+            time.sleep(0.05)
+        self.assertEqual(server.held(), {"192.168.1.66": 1})
+        while time.monotonic() < deadline and server.held():
+            time.sleep(0.1)
+        self.assertEqual(server.held(), {}, "the write timed out: the connection was let go")
 
     def test_an_address_outside_the_home_network_is_closed_before_it_takes_a_place(self):
         strangers = [self.server.connect("8.8.8.8") for _ in range(20)]
@@ -1076,7 +1301,7 @@ class BoxJsonSaysRemote(unittest.TestCase):
     """box.json's `remote` means the agent answers pairing on this box and can pair a phone now, not merely that its unit runs:
     on a box that refused every pairing, 3.4.0's box.json still offered it, and the app's "Turn on for this phone" failed."""
 
-    def ready(self, said, info):
+    def ready(self, said, info, program_age=None):
         said, clock, slept = list(said), [100.0], []
 
         def answers():
@@ -1085,7 +1310,8 @@ class BoxJsonSaysRemote(unittest.TestCase):
         def sleep(seconds):
             slept.append(seconds)
             clock[0] += seconds
-        got = pb.remote_ready(state=lambda name: info, answers=answers, sleep=sleep, mono=lambda: clock[0])
+        got = pb.remote_ready(state=lambda name: info, answers=answers, sleep=sleep, mono=lambda: clock[0],
+                              program_age=lambda: program_age)
         return got, slept
 
     def test_an_agent_that_answers_and_can_pair(self):
@@ -1110,6 +1336,19 @@ class BoxJsonSaysRemote(unittest.TestCase):
                            (["silent"], {"active": False, "age": None, "pid": 0, "restarts": 0}),
                            (["silent"], None)):
             self.assertEqual(self.ready(said, info), (False, []), (said, info))
+            self.assertEqual(self.ready(said, info, program_age=3000.0), (False, []), (said, info))
+
+    def test_an_agent_older_than_this_program_written_minutes_ago_is_the_one_before_an_update(self):
+        # 3.4.0's agent cannot be asked on 127.0.0.1 (it was bound to one interface), and the installer writes box.json before it
+        # restarts the agent: every update from 3.4.0 said `remote: null` for the minutes of the install.
+        old = {"active": True, "age": 86400.0, "pid": 7, "restarts": 0}
+        self.assertEqual(self.ready(["silent"], old, program_age=90.0), (None, []), "kept as it is")
+        self.assertEqual(self.ready(["silent"], old, program_age=pb.REMOTE_INSTALL_WINDOW + 1), (False, []), "not for long")
+        self.assertEqual(self.ready(["silent"], {"active": True, "age": 60.0, "pid": 7, "restarts": 0}, program_age=90.0),
+                         (False, []), "an agent started after the program was written is this program's")
+        self.assertEqual(self.ready(["unsafe"], old, program_age=90.0), (False, []), "an answer is an answer")
+        self.assertEqual(self.ready(["silent"], {"active": False, "age": None, "pid": 0, "restarts": 0}, program_age=90.0),
+                         (False, []))
 
 
 class BoxJsonWhilePiholeDoesNotAnswer(AgentCase):
@@ -1237,7 +1476,7 @@ class PairingAtHome(AgentCase):
 
     def pair_at(self, port):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("POST", "/remote/v1/pair", body=json.dumps({"v": 1, "phoneKey": Phone().key_b64}), headers={"sid": self.sid})
+        conn.request("POST", "/remote/v1/pair", body=json.dumps({"v": 1, "phoneKey": Phone().key_b64}), headers={"sid": self.sid, **JSON})
         status = conn.getresponse().status
         conn.close()
         return status
@@ -1582,6 +1821,370 @@ class RelayConnection(AgentCase):
         for bad in ("ws://relay.example", "https://relay.example", "relay.example", "wss://"):
             with self.assertRaises(ValueError):
                 pb.remote_relay_url({"SINKO_RELAY": bad})
+
+
+
+# ---------------------------------------------------------------- 3.4.2: what the second review of 3.4.1 found
+
+class PairingTakesJsonOnly(HttpServer):
+    """A pairing (and an unpairing at home) must come as JSON, as the app sends it. A web page that a family member opens at home
+    can POST to the box's port without asking first only as a form or plain text ("simple" requests); with this it gets 415 and
+    uses up no pairing try. A JSON POST from a page needs a preflight, which this server never answers."""
+
+    def raw(self, path, body, ctype):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"sid": self.sid}
+        if ctype is not None:
+            headers["Content-Type"] = ctype
+        conn.request("POST", path, body=body, headers=headers)
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r.status, (json.loads(data) if data else None)
+
+    def test_a_form_or_text_post_is_refused_before_it_is_counted(self):
+        body = json.dumps({"v": 1, "phoneKey": Phone().key_b64})
+        for ctype in (None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/jsonx"):
+            for _ in range(6):
+                status, answer = self.raw("/remote/v1/pair", body, ctype)
+                self.assertEqual(status, 415, ctype)
+                self.assertEqual(answer["error"]["key"], "unsupported_media_type")
+            self.assertEqual(self.raw("/remote/v1/unpair", json.dumps({"v": 1, "id": "0" * 16}), ctype)[0], 415, ctype)
+        self.assertEqual(len(self.agent.pair_tries), 0, "no try was counted")
+        self.assertEqual(self.agent.store.phones(), [])
+        for ctype in ("application/json", "application/json; charset=utf-8", "Application/JSON"):
+            self.assertEqual(self.raw("/remote/v1/pair", json.dumps({"v": 1, "phoneKey": Phone().key_b64}), ctype)[0], 200, ctype)
+
+    def test_pihole_not_answering_a_pairing_is_said_so_and_not_counted_as_a_failure(self):
+        self.pihole.outage_until = time.time() + 3600
+        status, answer = self.raw("/remote/v1/pair", json.dumps({"v": 1, "phoneKey": Phone().key_b64}), "application/json")
+        self.assertEqual((status, answer["error"]["key"]), (503, "pihole_unreachable"))
+        self.assertEqual(len(self.agent.pair_tries), 0, "not a failed try")
+        self.pihole.outage_until = 0
+
+    def test_tries_are_counted_by_the_address_they_come_from(self):
+        for _ in range(5):
+            self.assertEqual(self.raw("/remote/v1/pair", "{}", "application/json")[0], 400)
+        self.assertEqual(list(self.agent.pair_tries_from), ["127.0.0.1"])
+        self.assertEqual(self.raw("/remote/v1/pair", "{}", "application/json")[0], 429)
+
+
+class TheGuardAndItsJournal(AgentCase):
+    """What the agent remembers of Pi-hole's answer about its password, and what it writes to the journal."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [5000.0]
+        self.agent = pb.RemoteAgent(self.agent.store, base_url=self.agent.base, relay_url=None, clock=lambda: self.now,
+                                    password=mock_pihole.PASSWORD, monotonic=lambda: self.clock[0])
+
+    def down(self, yes=True):
+        self.pihole.outage_until = time.time() + 3600 if yes else 0
+
+    def test_half_an_hour_is_counted_from_the_first_ask_pihole_did_not_answer(self):
+        # 3.4.1 counted from Pi-hole's last answer: after half an hour with no question (no phone used, box.json's answer kept),
+        # the first ask that went unanswered already counted as "cannot pair", and box.json said null.
+        self.assertIs(self.agent.can_pair(), True)
+        self.clock[0] += 3 * pb.REMOTE_GUARD_UNKNOWN_MAX
+        self.down()
+        self.assertIsNone(self.agent.can_pair(), "one unanswered ask is not known yet")
+        self.clock[0] += pb.REMOTE_GUARD_UNKNOWN_MAX - 1
+        self.assertIsNone(self.agent.can_pair(), "nor is every unanswered ask after it, until half an hour has passed")
+        self.clock[0] += 1
+        self.assertIs(self.agent.can_pair(), False, "half an hour after the first")
+        self.down(False)
+        self.assertIs(self.agent.can_pair(), True, "an answer clears it")
+        self.clock[0] += pb.REMOTE_GUARD_EVERY
+        self.down()
+        self.assertIsNone(self.agent.can_pair(), "and the next silence is counted from its own first ask")
+
+    def test_a_fresh_agent_whose_pihole_never_answers_cannot_pair_after_half_an_hour(self):
+        self.down()
+        self.assertIsNone(self.agent.can_pair())
+        self.clock[0] += pb.REMOTE_GUARD_UNKNOWN_MAX
+        self.assertIs(self.agent.can_pair(), False)
+
+    def test_every_answer_is_remembered_from_when_it_was_asked(self):
+        # A slow "it wants a password" must not be trusted for longer than a quick one (it is as old as its question).
+        real = self.agent._auth
+
+        def slow(sid):
+            self.clock[0] += 15                            # Pi-hole took 15 s to answer
+            return real(sid)
+        self.agent._auth = slow
+        self.assertIs(self.agent.guarded(), True)
+        self.assertEqual(self.agent._guard[0], 5000.0, "stamped with the time of the question")
+        self.agent._auth = real
+        self.pihole.pwhash = ""
+        self.clock[0] = 5000.0 + pb.REMOTE_GUARD_EVERY
+        self.assertIs(self.agent.guarded(), False, "a minute after the question, asked again")
+
+    def test_an_older_question_answered_late_does_not_undo_a_newer_answer(self):
+        self.agent._guard, self.agent._guard_said = (6000.0, False), False
+        self.clock[0] = 5990.0                             # a question asked before the answer the agent has now
+        self.agent._guard_kept = lambda fresh: None
+        with self.assertLogs(pb.log, logging.INFO) as logs:
+            pb.log.info("only this")
+            self.assertIs(self.agent.guarded(), False, "the newer answer stands, also for this request")
+            self.down()
+            self.assertIs(self.agent.guarded(), False, "and a late failure does not undo it either")
+        self.assertEqual([r.getMessage() for r in logs.records], ["only this"], "and the journal is told nothing")
+        self.assertEqual(self.agent._guard, (6000.0, False))
+        self.assertIsNone(self.agent._guard_silent_since)
+
+    def test_after_pihole_answers_again_the_journal_also_says_whether_it_wants_a_password(self):
+        self.pihole.pwhash = ""
+        with self.assertLogs(pb.log, logging.INFO) as logs:
+            self.assertIs(self.agent.guarded(), False)
+            self.down()
+            self.clock[0] += pb.REMOTE_GUARD_EVERY
+            self.assertIsNone(self.agent.guarded())
+            self.down(False)
+            self.pihole.pwhash = mock_pihole.mock_hash(mock_pihole.PASSWORD)
+            self.clock[0] += pb.REMOTE_GUARD_EVERY
+            self.assertIs(self.agent.guarded(), True)
+        said = [r.getMessage() for r in logs.records]
+        self.assertEqual(len(said), 4, said)
+        self.assertIn("answers the agent again", said[2])
+        self.assertIn("asks this machine for a password again", said[3])
+
+    def test_the_journal_says_when_pihole_stops_and_starts_answering_once_each(self):
+        with self.assertLogs(pb.log, logging.INFO) as logs:
+            self.assertIs(self.agent.can_pair(), True)
+            self.down()
+            for _ in range(5):
+                self.clock[0] += pb.REMOTE_GUARD_EVERY
+                self.assertIsNone(self.agent.can_pair())
+            self.down(False)
+            for _ in range(3):
+                self.clock[0] += pb.REMOTE_GUARD_EVERY
+                self.assertIs(self.agent.can_pair(), True)
+            self.pihole.pwhash = ""
+            for _ in range(3):
+                self.clock[0] += pb.REMOTE_GUARD_EVERY
+                self.assertIs(self.agent.can_pair(), False)
+            self.pihole.pwhash = mock_pihole.mock_hash(mock_pihole.PASSWORD)
+            self.clock[0] += pb.REMOTE_GUARD_EVERY
+            self.agent.can_pair()
+        said = [(r.levelname, r.getMessage().split(":")[1].strip()[:30]) for r in logs.records if r.name == pb.log.name]
+        self.assertEqual([lvl for lvl, _ in said], ["WARNING", "INFO", "WARNING", "INFO"], said)
+        self.assertIn("did not answer", logs.records[0].getMessage())
+        self.assertIn("answers the agent again", logs.records[1].getMessage())
+
+    def test_from_away_a_pihole_that_does_not_answer_is_said_so(self):
+        # 3.4.1 told the parent "The box needs a password before it can be reached from away" when Pi-hole did not answer.
+        phone, status, _ = self.pair()
+        self.assertEqual(status, 200)
+        self.clock[0] += pb.REMOTE_GUARD_EVERY
+        self.down()
+        answer, _ = self.ask(phone, p="/api/groups", headers={"sid": self.sid})
+        body = json.loads(base64.b64decode(answer["b"]))
+        self.assertEqual((answer["s"], body["error"]["key"]), (503, "pihole_unreachable"))
+        self.down(False)
+        self.pihole.pwhash = ""
+        self.clock[0] += pb.REMOTE_GUARD_EVERY
+        answer, _ = self.ask(phone, p="/api/groups", headers={"sid": self.sid})
+        self.assertEqual((answer["s"], json.loads(base64.b64decode(answer["b"]))["error"]["key"]), (503, "remote_unsafe"))
+
+
+class BoxJsonKeepsOnlyWhatItWrites(unittest.TestCase):
+    def test_a_hand_edit_equal_to_it_in_python_is_not_kept(self):
+        for odd in ({"v": True, "port": pb.REMOTE_PORT}, {"v": 1.0, "port": pb.REMOTE_PORT}, {"v": 1, "port": float(pb.REMOTE_PORT)},
+                    {"v": 1, "port": pb.REMOTE_PORT, "x": 1}):
+            with unittest.mock.patch.object(pb, "remote_ready", lambda: None):
+                info = pb.box_info({}, ip=None, mdns=False, before={"v": 1, "remote": odd})
+            self.assertIsNone(info["remote"], odd)
+        with unittest.mock.patch.object(pb, "remote_ready", lambda: None):
+            info = pb.box_info({}, ip=None, mdns=False, before={"v": 1, "remote": {"v": 1, "port": pb.REMOTE_PORT}})
+        self.assertEqual(info["remote"], {"v": 1, "port": pb.REMOTE_PORT})
+
+
+class TheLooksAtThePhones(AgentCase):
+    """The agent's look every 30 s (the page's removals, and the relay connection following the phones)."""
+
+    def run_looks(self, n, phones_reads=None, mirror=None):
+        """Runs _mirror_run for `n` looks; returns how long it waited after each."""
+        waits = []
+        agent = self.agent
+        agent.link = unittest.mock.Mock()
+        if mirror is not None:
+            agent.mirror_once = mirror
+        if phones_reads is not None:
+            reads = list(phones_reads)
+            agent.store.phones = lambda: reads.pop(0) if len(reads) > 1 else reads[0]
+
+        class Wake:
+            def clear(self):
+                pass
+
+            def set(self):
+                pass
+
+            def wait(self, seconds):
+                waits.append(seconds)
+                if len(waits) >= n:
+                    agent._stopping = True
+        agent._mirror_wake = Wake()
+        with self.assertLogs(pb.log, logging.INFO) as logs:
+            pb.log.info("looks")
+            agent._mirror_run()
+        return waits, agent.link.want.call_args_list, logs
+
+    def test_an_error_in_a_look_does_not_end_the_looks(self):
+        # 3.4.1 caught transport errors only: anything else (a thread that cannot start, a Pi-hole answer nested too deep) ended
+        # the looks for good, and with them the relay connection following the phones and the page's removals.
+        calls = []
+
+        def mirror():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("can't start new thread")
+            if len(calls) == 2:
+                raise RecursionError("maximum recursion depth exceeded")
+            return False
+        try:
+            waits, wants, logs = self.run_looks(3, mirror=mirror, phones_reads=[[{"key": "k"}]])
+        except (RuntimeError, RecursionError) as err:
+            self.fail("the looks ended: %r" % err)
+        self.assertEqual(len(calls), 3, "it looked again after each")
+        self.assertEqual([c.args for c in wants], [(True,)] * 3, "and the relay connection followed the phones each time")
+        self.assertEqual(waits[:2], [pb.REMOTE_MIRROR_EVERY] * 2, "and soon")
+        self.assertTrue(any("list of phones failed" in r.getMessage() for r in logs.records))
+
+    def test_the_phones_are_read_once_per_look(self):
+        # A forget-all between two reads left the connection up (first read: phones) and the next look an hour away (second: none).
+        waits, wants, _ = self.run_looks(1, phones_reads=[[{"key": "k"}], []], mirror=lambda: False)
+        self.assertEqual([c.args for c in wants], [(True,)])
+        self.assertEqual(waits, [pb.REMOTE_MIRROR_EVERY], "it looks again soon, and then sees the phones are gone")
+
+
+class TheRelayConnectionsWake(unittest.TestCase):
+    def test_a_wake_for_a_connection_that_is_kept_is_not_left_over(self):
+        # The last phone unpaired and another paired while the connection was being made: both wakes are for the connection that
+        # is now there. Left set, the next round (after that connection ends) came at once, with no back-off and no jitter.
+        link = pb.RelayLink("ws://127.0.0.1:9/v1/box", b"s" * 32, lambda *a: None, backoff=(30, 30))
+        connects = []
+
+        class FakeWs:
+            def __init__(self, url):
+                connects.append(time.monotonic())
+                if len(connects) == 1:
+                    link.want(False)
+                    link.want(True)
+
+            def send_text(self, text):
+                pass
+
+            def serve(self, on_text, on_binary):
+                raise pb.WebSocketClosed("the relay closed it")
+
+            def close(self):
+                pass
+        with unittest.mock.patch.object(pb, "WebSocketLink", FakeWs):
+            link.want(True)
+            time.sleep(1.0)
+            n = len(connects)
+            link.want(False)
+        self.assertEqual(n, 1, "no second connection within a second of the first one ending: it waits its back-off")
+
+
+class TheLatestRequestIsKeptOnDisk(AgentCase):
+    """The board has no battery-backed clock: after a power cut it starts at the time it last saved, which can be minutes before
+    the last requests it carried out. A relay that kept one of them could hand it over again, and it would be new to the clock.
+    The agent writes down the latest `ts` it carried out (at most once a minute), and refuses anything up to it after a start."""
+
+    def setUp(self):
+        super().setUp()
+        self.phone, status, _ = self.pair()
+        self.assertEqual(status, 200)
+        self.mono = 100.0
+
+    def new_agent(self):
+        return pb.RemoteAgent(pb.RemoteStore(self.dir), base_url=self.agent.base, relay_url=None, clock=lambda: self.now,
+                              password=mock_pihole.PASSWORD, monotonic=lambda: self.mono)
+
+    def send(self, agent, ts, e=None):
+        msg1, finish = self.phone.request(agent.box_public, p="/api/groups", headers={"sid": self.sid}, ts=ts, ephemeral=e)
+        return msg1, json.loads(finish(agent.handle_frame(pb.noise_frame(msg1))[1:]))
+
+    def test_after_a_power_cut_a_request_from_before_it_is_stale_and_the_apps_retry_passes(self):
+        agent = self.new_agent()
+        mark = os.path.join(self.dir, pb.REMOTE_TS_MARK_FILE)
+        self.assertEqual(self.send(agent, self.now)[1]["s"], 200)
+        self.assertTrue(os.path.exists(mark), "the latest request is written down")
+        self.assertEqual(read_text(mark), "%d\n" % math.ceil(self.now))
+        made = self.now + 30
+        self.now += 30
+        e = os.urandom(32)
+        msg1, answer = self.send(agent, made, e)
+        self.assertEqual(answer["s"], 200)
+        self.assertEqual(read_text(mark), "%d\n" % math.ceil(self.NOW), "not written again within the minute")
+        self.now += 60
+        self.assertEqual(self.send(agent, self.now)[1]["s"], 200)
+        self.assertEqual(read_text(mark), "%d\n" % math.ceil(self.now), "a minute later it is")
+        cut = self.now
+        # The power goes; the box starts with the clock it saved minutes before the requests above.
+        self.now, self.mono = self.NOW - 120, 5.0
+        again = self.new_agent()
+        self.now, self.mono = self.NOW - 100, 25.0
+        _, finish = self.phone.request(again.box_public, p="/api/groups", headers={"sid": self.sid}, ts=made, ephemeral=e)
+        replayed = json.loads(finish(again.handle_frame(pb.noise_frame(msg1))[1:]))
+        self.assertEqual(replayed, {"v": 1, "e": "stale", "now": math.ceil(cut) + 1},
+                         "inside the five minutes of the box's clock, after its start, but not after what was carried out")
+        self.assertEqual(self.send(again, replayed["now"])[1]["s"], 200, "the app's one retry, with the `now` it was given, passes")
+
+    def test_a_clock_far_behind_the_mark_lets_nothing_through_until_it_is_set(self):
+        # Measured from the mark instead, what passed while the clock was behind was never written down (its `ts` stayed at the
+        # mark) and could be played again after another restart. The relay needs the internet, so does the time server.
+        agent = self.new_agent()
+        self.assertEqual(self.send(agent, self.now)[1]["s"], 200)
+        mark = math.ceil(self.now)
+        cut = self.now
+        self.now, self.mono = self.NOW - 1200, 5.0
+        again = self.new_agent()
+        self.mono += 1
+        _, first = self.send(again, cut + 30)
+        self.assertEqual(first, {"v": 1, "e": "stale", "now": mark + 1})
+        self.assertEqual(self.send(again, first["now"])[1]["e"], "stale", "the retry too, while the clock is that far behind")
+        self.now = cut + 60                                 # the clock is set
+        self.assertEqual(self.send(again, self.now)[1]["s"], 200)
+
+    def test_a_mark_that_cannot_be_written_is_tried_again_a_minute_later_not_at_every_request(self):
+        agent = self.new_agent()
+        tries = []
+
+        def fail(ts):
+            tries.append(ts)
+            raise OSError(30, "Read-only file system")
+        agent.store.save_ts_mark = fail
+        with self.assertLogs(pb.log, logging.WARNING):
+            for i in range(5):
+                self.assertEqual(self.send(agent, self.now + i)[1]["s"], 200)
+        self.assertEqual(len(tries), 1)
+
+    def test_a_restart_with_the_clock_right_costs_nothing(self):
+        agent = self.new_agent()
+        self.assertEqual(self.send(agent, self.now)[1]["s"], 200)
+        self.now += 5
+        self.mono += 5
+        again = self.new_agent()
+        self.now += 1
+        self.mono += 1
+        self.assertEqual(self.send(again, self.now)[1]["s"], 200)
+
+    def test_a_mark_far_ahead_of_the_clock_is_not_used(self):
+        # From a clock that was hours ahead once: it would refuse every phone until the clock caught up.
+        pb.RemoteStore(self.dir).save_ts_mark(int(self.now) + pb.REMOTE_TS_MARK_AHEAD_MAX + 60)
+        agent = self.new_agent()
+        self.assertEqual(agent.ts_floor, 0)
+        self.assertEqual(self.send(agent, self.now)[1]["s"], 200)
+
+    def test_a_damaged_mark_is_none(self):
+        os.makedirs(self.dir, exist_ok=True)
+        for text in ("", "x", "-5", "1e9", "12345678901234567890"):
+            with open(os.path.join(self.dir, pb.REMOTE_TS_MARK_FILE), "w") as fh:
+                fh.write(text)
+            self.assertEqual(pb.RemoteStore(self.dir).ts_mark(), 0, text)
 
 
 if __name__ == "__main__":

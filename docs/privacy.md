@@ -195,7 +195,9 @@ leaves your home network.
 **At home.** Pairing gives the box your phone's public key (a number that cannot open anything by itself) and the name of
 the phone (for example "iPhone"), and gives the phone the box's public key. The box keeps the phones in a file only its
 administrator account can read (`/etc/sinko/remote/`): the key, the name, when it was paired and when it
-was last used (noted no more often than once an hour). *My box*, *Reach from away* lists them, and *Remove* takes a phone off. At most ten phones.
+was last used (noted no more often than once an hour). Beside them it keeps the time of the latest message from away it
+carried out (noted no more often than once a minute, so that a copy of an older message is refused after a restart; it says
+nothing about which phone sent it or what it asked). *My box*, *Reach from away* lists the phones, and *Remove* takes a phone off. At most ten phones.
 
 **Away.** While a phone is paired, the box keeps one connection open to the project's relay (`relay.sayedho.me`). Every
 message between your phone and the box is encrypted end to end (the Noise protocol, the keys exchanged at home): the relay
@@ -460,7 +462,8 @@ to see something new, this statement changes first, with the release that does i
 
 **في البيت.** يعطي الربطُ الصندوقَ المفتاحَ العام لهاتفك (رقمًا لا يفتح شيئًا وحده) واسمَ الهاتف (مثل «iPhone»)، ويعطي
 الهاتفَ المفتاحَ العام للصندوق. ويحفظ الصندوق الهواتف في ملف لا يقرؤه إلا حساب المدير عليه (`/etc/sinko/remote/`): المفتاح،
-والاسم، ووقت الربط، ووقت آخر استخدام (لا يُكتب أكثر من مرة كل ساعة). وتعرضها «صندوقي» ثم «الوصول من خارج البيت»، وفيها
+والاسم، ووقت الربط، ووقت آخر استخدام (لا يُكتب أكثر من مرة كل ساعة). ويحفظ بجانبها وقت آخر رسالة من خارج البيت نفّذها (لا
+يُكتب أكثر من مرة كل دقيقة، كي يرفض نسخةً من رسالة أقدم بعد إعادة التشغيل؛ ولا يقول أيَّ هاتف أرسلها ولا ماذا طلبت). وتعرض الهواتفَ «صندوقي» ثم «الوصول من خارج البيت»، وفيها
 «إزالة» لفصل أي هاتف. عشرة هواتف على الأكثر.
 
 **خارج البيت.** ما دام هاتف مربوطًا، يُبقي الصندوق اتصالًا واحدًا مفتوحًا بمرحّل المشروع (`relay.sayedho.me`). وكل رسالة بين
