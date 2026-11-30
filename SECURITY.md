@@ -40,12 +40,15 @@ who is asked for a password the first time they open the page knows that someone
 A ready-made box also has **no login of any kind** (root is locked, SSH passwords are off, there is no key and no
 support account), so there is no remote support and no back door; the seller and the project cannot connect to it.
 That stays true with *Reach from away*: only the phones the parent pairs at home, signed in, get through, each request
-is encrypted end to end between that phone and the box, is accepted once and only within minutes of being made (a restart of
-the box's agent does not let an old one through again, with one gap: the box has no clock battery, so after a power cut,
-until it has set its clock from the internet, a request from just before the cut could be accepted once more if the relay
-kept a copy), and still needs the parent's session for Pi-hole. The relay passes bytes it cannot read; it cannot send
-anything of its own that the box would accept, and holds no key. A sealed image carries no agent key, relay route or paired
-phone: every box makes its own at its first start.
+is encrypted end to end between that phone and the box, is accepted once and only within minutes of being made, and still
+needs the parent's session for Pi-hole. A restart of the box's agent does not let an old request through again, with two
+gaps, each of which needs a relay that kept a copy. A request whose time ran ahead of the box's clock (by about a second at
+most) could be accepted once more if the agent restarted within that lead. And the box has no clock battery: after a power
+cut, until it has set its clock from the internet, a request made in the minutes after the box last saved its clock could
+be accepted once more. With systemd-timesyncd from systemd 250 on, which saves the clock about every minute, those are about
+the last minute before the cut; on older systems, or with another time service, they can be much earlier. The relay passes
+bytes it cannot read; it cannot send anything of its own that the box would accept, and holds no key. A sealed image carries
+no agent key, relay route or paired phone: every box makes its own at its first start.
 
 Pairing happens over plain http on the home network, like signing in to the page: someone on the home network at that
 moment could put their own key in its place. That is no worse than the password, which crosses the same network. Once paired,

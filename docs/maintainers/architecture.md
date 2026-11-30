@@ -573,11 +573,14 @@ is checked byte for byte by `tests/test_remote.py`. The relay's code is in the a
   228/SECCOMP, also 1 to 254), grep would count it as "no agent here" and the unit would stop quietly, where now `ExecStart` fails
   visibly and is restarted (checked on 252 and 257 with an `InaccessiblePaths=` that cannot be set up). systemd still gives a `+`
   command the unit's mount namespace with `ReadWritePaths=` and `BindPaths=`, so the unit has neither (`test_units.sh`).
-  `Restart=always` does not restart a skipped start (`service_shall_restart()` leaves out `SERVICE_SKIP_CONDITION` in systemd 252
-  and 257, Debian 12 and 13; checked on both, `NRestarts` stays 0). The update engine of 3.4.1 and later also removes the unit
-  (`disable --now`, the file, `daemon-reload`) once the installer of a release that ships no `systemd/sinko-remote.service` has
-  succeeded. A box that goes back straight from 3.4.0 keeps 3.4.0's unit, which has neither: it restarts every 10 s until the box
-  updates to a release with the agent (a pinned box never does; `sudo systemctl disable --now sinko-remote` stops it).
+  From systemd 251 on, `Restart=always` does not restart a skipped start (`service_shall_restart()` leaves out
+  `SERVICE_SKIP_CONDITION`; checked on 252 and 257, Debian 12 and 13: `NRestarts` stays 0). Before 251 it does (systemd's NEWS
+  for 251): on 247 to 250 (Debian 11, Ubuntu 22.04) a skipped start is restarted every 10 s, and only taking the unit away stops
+  that. The update engine of 3.4.1 and later takes it away (`disable --now`, the file, `daemon-reload`) once the installer of a
+  release that ships no `systemd/sinko-remote.service` has succeeded. Going back with the curl installer and `SINKO_REF` does
+  not: on 247 to 250 the unit then skips every 10 s until `sudo systemctl disable --now sinko-remote`. A box that goes back
+  straight from 3.4.0 keeps 3.4.0's unit, which has neither: it restarts every 10 s until the box updates to a release with the
+  agent (a pinned box never does; `sudo systemctl disable --now sinko-remote` stops it).
 * **The paired phones** are in `/etc/sinko/remote/phones.json`, which `sudo sinko remote --forget-all` changes from a process of
   its own: the agent reads the file again whenever it changed (inode, time of change, size), so a forgotten phone is refused from
   its next request on, and its relay connection follows the phones within 30 s (its look at pb-remote). Every change of the file (pair,
@@ -592,15 +595,17 @@ is checked byte for byte by `tests/test_remote.py`. The relay's code is in the a
   tried again every minute. `POST /remote/v1/pair` (`sid` header,
   `{"v":1,"phoneKey":<base64 32>,"name":<≤40>}` → `{"v":1,"boxKey","route"}`), `POST /remote/v1/unpair` (`{"v":1,"phoneKey"}` or
   `{"v":1,"id"}`), `GET /remote/v1/phones` (no keys). The session is checked with `GET /api/auth` on 127.0.0.1, then (each time)
-  whether Pi-hole wants a password at all (below). At most 5 pairing tries a minute and 10 phones (an 11th is 409
-  `too_many_phones`); a body over 4 KiB is 413. A device at home must not be able to shut pairing or box.json's question out
+  whether Pi-hole wants a password at all (below). At most 5 pairing tries a minute, for all phones together and counted before
+  the session check, and 10 phones (an 11th is 409 `too_many_phones`); a body over 4 KiB is 413. Connections to the port
   (3.4.1's first cut timed out each read, not the request, and counted every connection alike: 16 connections sending a byte
-  every few seconds held the port): a request must have arrived in full 10 s after its connection was taken in, every read
-  bounded by what is left (one more on a connection kept open gets 10 s again, from the answer before it); the home network gets
-  16 connections at once, at most 4 from one address (the app keeps one open at most), and one more is closed at once; the box
-  itself (127.0.0.0/8: box.json's question and the doctor's) is never counted, its connections bounded by the deadline only; an
-  address outside the home network is closed at once, before it takes a place. A device that holds several addresses can still
-  fill the 16 (the box's own question is still answered). No CORS: only the app asks here.
+  every few seconds held the port, box.json's question included): a request must have arrived in full 10 s after its connection
+  was taken in, every read bounded by what is left (one more on a connection kept open gets 10 s again, from the answer before
+  it); the home network gets 16 connections at once, at most 4 from one address (the app keeps one open at most), and one more
+  is closed at once; the box itself (127.0.0.0/8: box.json's question and the doctor's) is never counted, its connections
+  bounded by the deadline only, so connections held from the home network cannot shut its question out; an address outside the
+  home network is closed at once, before it takes a place. What a device at home can still do: with several addresses, fill the
+  16 places; and, as the tries are shared, keep the parent's pairing waiting (429 `too_many_requests`) by sending made-up
+  pairings, which without a session cost Pi-hole nothing. No CORS: only the app asks here.
 * **From away:** while a phone is paired, one WebSocket to `<relay>/v1/box`, hello `{"route","secret"}`, reconnect 5 s doubling to
   5 min with jitter, a link quiet for 75 s is dropped (the relay pings every 30 s). Only a change of whether a connection is
   wanted cuts the back-off short: the agent says what it wants at every look at pb-remote (every 30 s), and a wake each time made
@@ -613,9 +618,13 @@ is checked byte for byte by `tests/test_remote.py`. The relay's code is in the a
   ephemeral keys live in the agent's memory only: the start rule is what keeps a relay from playing a request again after a restart
   (every install and update restarts the agent). The start is counted back from now on the monotonic clock, so it moves with the
   box's clock when that is set (a board without a battery-backed clock boots with an old time); `now` in that answer is never
-  before the start, so the app's one retry with it passes. Not covered: after a power cut the clock restarts behind the real
-  time and the unit is not ordered after time sync, so until the clock is set a request from just before the cut can pass once
-  more (a relay that kept it is needed too). A high-water mark of the newest `ts` carried out, kept on disk, would close it.
+  before the start, so the app's one retry with it passes. Not covered: after a power cut the clock starts from the time last
+  saved, behind the real time, and the unit is not ordered after time sync, so until the clock is set a request made in the
+  minutes after that save can pass once more (a relay that kept it is needed too). With systemd-timesyncd from systemd 250 on
+  (`SaveIntervalSec=`, about every minute) that is about the last minute before the cut; on older systems, or with another time
+  service, it can be much earlier (`docs/hardware-test-checklist.md`: the saved clock can be up to an hour old). A high-water
+  mark of the newest `ts` carried out, kept on disk, would close it. Also not covered: a `ts` that ran ahead of the box's clock
+  (by about a second at most) can pass once more if the agent restarted within that lead.
   More than 4 at once → clear `busy`. Passed to Pi-hole: `/api/` and `/pb/` paths (no dot segments, no escaped dots, slashes or backslashes), GET POST PUT PATCH DELETE, the headers `sid`,
   `content-type`, `accept`; back: status, `date`, `content-type`, `content-disposition` and the body (never `Set-Cookie`). An answer
   whose frame would pass 8 MiB (the relay's limit) is a 502 inside. `POST /remote/v1/unpair` from away removes the phone that sent it

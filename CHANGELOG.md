@@ -3,26 +3,30 @@
 All notable changes to Sinko. Versions follow [Semantic Versioning](https://semver.org); the newest release is at the top.
 Boxes learn about a release from this repository's GitHub releases, whose notes are the section of this file.
 
-## [3.4.1] - 2026-11-29
+## [3.4.1] - 2026-11-30
 
 ### Fixed
 - **A message sent from away can no longer be played again after an update or a restart.** The box remembered which messages
   from away it had already carried out only until its part for reaching it from away restarted, which every update does.
   Someone who kept a copy of a message on its way could have handed it to the box once more in the minutes after that, for
   example the parent's "turn internet off" after the parent had already turned it back on. The box now refuses every message
-  made before that part started; the app simply sends it again. One gap is left after a power cut: the box has no clock battery,
-  so until it has set its clock from the internet, a message from just before the cut could still be handed to it once more.
-- **"Turn on for this phone" works on every box that offers it.** The box answered pairing only on one of its connections,
-  the one Pi-hole was set up on. A box moved from the cable to Wi-Fi (or back), or a box on the cable and Wi-Fi at once, could
-  refuse every phone while the app offered to pair it, and the app said it could not reach the box. Pairing now answers on every
-  connection of the box, still only for devices at home and only with the parent password. The app is offered pairing only
-  while the box can pair a phone (Pi-hole not answering for a moment, while it restarts for example, does not take the offer
-  away), and the phones already paired keep reaching the box from away whatever happens to pairing at home.
+  made before that part started; the app simply sends it again. A gap is left after a power cut: the box has no clock battery,
+  so until it has set its clock from the internet, a message made in the minutes after the box last saved its clock could still
+  be handed to it once more. With systemd-timesyncd from systemd 250 on, which saves the clock about every minute, those are
+  about the last minute before the cut; on older systems, or with another time service, they can be much earlier.
+- **"Turn on for this phone" works whichever connection the box uses: the cable, Wi-Fi or both.** The box answered pairing
+  only on one of its connections, the one Pi-hole was set up on. A box moved from the cable to Wi-Fi (or back), or a box on the
+  cable and Wi-Fi at once, could refuse every phone while the app offered to pair it, and the app said it could not reach the
+  box. Pairing now answers on every connection of the box, still only for devices at home and only with the parent password.
+  The app is offered pairing only while the box can pair a phone (Pi-hole not answering for a moment, while it restarts for
+  example, does not take the offer away), and the phones already paired keep reaching the box from away whatever happens to
+  pairing at home.
 - **`sudo sinko remote --forget-all` works at once.** The box went on letting the forgotten phones in, and could even write them
   back, until it restarted. It now refuses them from their next message on and closes its connection to Sinko's relay within a
   minute, and the command says so.
 - **Right after Pi-hole's password was removed, any phone at home could pair for a minute.** The box remembered for a minute
-  that Pi-hole wanted a password. Pairing now asks Pi-hole every time.
+  that Pi-hole wanted a password. Pairing now asks Pi-hole each time whether a password is still wanted. For pairing, only a
+  "no password" answer is remembered, for ten seconds, and during them pairing is refused.
 - **Going back to a version from before 3.4.0 no longer leaves a part of the box failing every ten seconds.** After `sudo sinko
   rollback` or `sudo sinko update --ref v3.3.3 --force`, the part for reaching the box from away stayed switched on with nothing
   to start, and the box tried to start it again every ten seconds for as long as it ran. From this version on that part starts
