@@ -1,7 +1,7 @@
 [Unit]
 Description=Sinko reach from away (the parent's paired phones, through Sinko's relay, encrypted end to end)
 Documentation=https://github.com/iret33/sinko
-# Pairing answers only on the home network's interface (port 8790); the relay connection is opened only while a phone is
+# Pairing answers only to the home network (port 8790); the relay connection is opened only while a phone is
 # paired. What the relay sees and does not see: docs/privacy.md. A box made from a sealed image makes its own keys here.
 After=pihole-FTL.service network-online.target sinko-firstboot.service
 Wants=network-online.target
@@ -9,6 +9,18 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# Only a program that has the agent. Going back to a release from before 3.4.0 (`sinko rollback`, `sinko update --ref v3.3.3
+# --force`, an update that failed and was put back) leaves this unit behind and enabled: that release's installer has never
+# heard of it. Without this line it would start a program that has no `sinko remote` every 10 s for ever. grep exits 1 for such
+# a program and 2 for none at all (uninstalled); for 1 to 254 systemd skips the start, and from systemd 251 on a skipped start is
+# not restarted: Restart=always does not count SERVICE_SKIP_CONDITION (service_shall_restart(), checked in 252 and 257, Debian 12
+# and 13). On 247 to 250 (Debian 11, Ubuntu 22.04) it is, every 10 s, until the unit is taken away. The line it looks for is
+# REMOTE_AGENT_MARK in bin/sinko. From 3.4.1 on, `sinko update` and `sinko rollback` take the unit away.
+# The "+" runs grep without the sandbox's restrictions below (seccomp, capabilities, the protecting mounts): when one of them cannot
+# be set up (226/NAMESPACE, 228/SECCOMP: also 1 to 254), grep would count it as "no agent here" and the unit would stop quietly;
+# now ExecStart fails where `systemctl status` shows it, and is restarted. (systemd still gives a "+" command the unit's mount
+# namespace, with ReadWritePaths= and BindPaths=: this unit has neither.)
+ExecCondition=+/bin/grep -qsF "sinko-remote: this program has the agent" /opt/sinko/bin/sinko
 ExecStart=/usr/bin/python3 /opt/sinko/bin/sinko remote
 Restart=always
 RestartSec=10
@@ -20,13 +32,14 @@ ConfigurationDirectoryMode=0700
 UMask=0077
 # This service is the one part of Sinko that something on the internet can talk to (through the relay, and only after the
 # box has checked that a paired phone sent it), so it gets the sandbox the scheduler cannot have. What it does:
-#   * answers pairing on port 8790 of the home network (SO_BINDTODEVICE: CAP_NET_RAW on kernels before 5.7)
+#   * answers pairing on port 8790 of every IPv4 interface, to home network addresses only and with the parent's session (3.4.0
+#     tied it to one interface with SO_BINDTODEVICE, which can refuse every pairing: no CAP_NET_RAW any more)
 #   * talks to Pi-hole on 127.0.0.1 and to the relay (wss)                  -> AF_INET, AF_INET6
-#   * reads Pi-hole's settings with `pihole-FTL --config` (webserver.port, dns.interface); when the sandbox stops that, it
-#     falls back to port 80 and the interface of the default route          -> CAP_DAC_READ_SEARCH to read them as root
+#   * reads Pi-hole's web server port with `pihole-FTL --config webserver.port`; when the sandbox stops that, it falls back to
+#     port 80                                                                -> CAP_DAC_READ_SEARCH to read it as root
 #   * writes nothing but its own folder
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

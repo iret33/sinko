@@ -458,7 +458,7 @@ class AutoUpdateTests(Fixture):
         self.assertEqual(self.runner_calls, [])
 
     def test_not_when_nothing_newer_is_known_or_it_is_already_installed(self):
-        for latest in (None, "3.0.0", "2.9.0"):
+        for latest in (None, pb.VERSION, "2.9.0"):
             self.set_state(lambda s: s["update"].update(latest=latest))
             self.settle()
             self.assertEqual(self.runner_calls, [], latest)

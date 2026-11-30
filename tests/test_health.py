@@ -1,5 +1,6 @@
 """`sinko status` (version, update block, counter answer) and `sinko doctor` (version, pending update, disk space,
 CPU temperature, clock, anonymous counter)."""
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -53,7 +54,10 @@ class Env(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
-        env = mock.patch.dict(os.environ, {"SINKO_STATE_DIR": os.path.join(self.tmp, "state")})
+        # The units folder is the test's own: the agent for reaching the box from away has a doctor line only where its unit is.
+        self.units = os.path.join(self.tmp, "units")
+        env = mock.patch.dict(os.environ, {"SINKO_STATE_DIR": os.path.join(self.tmp, "state"), "SINKO_UNIT_DIR": self.units,
+                                           "SINKO_REMOTE_DIR": os.path.join(self.tmp, "remote")})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("SINKO_TELEMETRY_URL", None)
@@ -161,6 +165,78 @@ class HealthChecksTests(Env):
         rep, _ = self.report(default_state(), FakeProbe(free=10 * MB, temp=90.0, synced=False))
         self.assertEqual(len(rep.warnings), 3)
         self.assertEqual(rep.finish(), 0)
+
+
+class RemoteAgentDoctorTests(Env):
+    """The doctor's line about the agent that lets paired phones reach the box from away (sinko-remote.service): whether it runs,
+    answers pairing and can pair, and the address the app pairs at. The agent is optional, so it is never something to fix; a
+    unit that systemd restarts again and again is "active" for a moment after every start, so its restarts count, as for the
+    scheduler."""
+
+    UP = {"active": True, "age": 3600.0, "pid": 7, "restarts": 0}
+
+    def remote_lines(self, info, said="ready", installed=True, phones=0):
+        if installed:
+            os.makedirs(self.units, exist_ok=True)
+            with open(os.path.join(self.units, "sinko-remote.service"), "w") as fh:
+                fh.write("[Unit]\n")
+        if phones:
+            os.makedirs(os.environ["SINKO_REMOTE_DIR"], exist_ok=True)
+            with open(os.path.join(os.environ["SINKO_REMOTE_DIR"], "phones.json"), "w") as fh:
+                json.dump([{"key": base64.b64encode(bytes([i + 1]) * 32).decode(), "name": "p%d" % i, "added": 1, "lastUsed": 0}
+                           for i in range(phones)], fh)
+        lines = []
+        rep = pb.Report(out=lines.append)
+        asked = []
+        with mock.patch.object(pb, "default_route_ipv4", lambda: "192.168.1.249"), \
+                mock.patch.object(pb, "default_route_interface", lambda: "end0"):
+            pb.remote_check(rep, state=lambda name: asked.append(name) or info, answers=lambda: said)
+        return rep, lines, asked
+
+    def test_an_agent_that_answers_and_can_pair_is_ok_with_where_the_app_pairs_and_how_many_phones(self):
+        rep, lines, asked = self.remote_lines(self.UP, phones=2)
+        self.assertEqual(asked, ["sinko-remote"])
+        self.assertEqual(lines, ["  ok    reach from away: the agent answers pairing on port 8790 of every interface (the app pairs at "
+                                 "192.168.1.249 on end0); 2 phones paired"])
+
+    def test_an_agent_that_runs_but_does_not_answer_or_cannot_pair_is_a_warning(self):
+        rep, lines, _ = self.remote_lines(self.UP, said="silent")
+        self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
+        self.assertIn("the agent runs but does not answer pairing on port 8790", lines[0])
+        rep, lines, _ = self.remote_lines(self.UP, said="unsafe")
+        self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
+        self.assertIn("Pi-hole lets programs on this box in without a password", lines[0])
+
+    def test_pihole_not_answering_the_agent_just_now_is_a_warning_of_its_own(self):
+        # Not "Pi-hole lets programs in": the agent could not ask (FTL restarting, the nightly list refresh), and box.json keeps
+        # what it said.
+        rep, lines, _ = self.remote_lines(self.UP, said="unknown")
+        self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
+        self.assertIn("Pi-hole did not answer the agent just now", lines[0])
+        self.assertNotIn("without a password", lines[0])
+
+    def test_an_agent_that_keeps_restarting_is_a_warning_not_something_to_fix(self):
+        for info in ({"active": True, "age": 1.0, "pid": 7, "restarts": 40},
+                     {"active": False, "age": None, "pid": 0, "restarts": 40}):
+            rep, lines, _ = self.remote_lines(info)
+            self.assertEqual(rep.fixes, [])
+            self.assertEqual(len(rep.warnings), 1, lines)
+            self.assertIn("keeps stopping and being restarted (40 restarts)", lines[0])
+            self.assertIn("journalctl -u sinko-remote", lines[0])
+
+    def test_an_agent_that_restarted_long_ago_and_has_run_since_is_fine(self):
+        rep, lines, _ = self.remote_lines({"active": True, "age": 900.0, "pid": 7, "restarts": 3})
+        self.assertEqual(rep.warnings, [])
+        self.assertTrue(lines[0].startswith("  ok    reach from away: the agent answers pairing"), lines)
+
+    def test_an_agent_that_does_not_run_is_a_warning(self):
+        rep, lines, _ = self.remote_lines({"active": False, "age": None, "pid": 0, "restarts": 0})
+        self.assertEqual((len(rep.warnings), rep.fixes), (1, []))
+        self.assertIn("reach from away: the agent is not running", lines[0])
+
+    def test_nothing_where_the_agent_is_not_installed_or_systemd_cannot_be_asked(self):
+        self.assertEqual(self.remote_lines(self.UP, installed=False)[1:], ([], []))
+        self.assertEqual(self.remote_lines(None)[1], [])
 
 
 class SystemProbeTests(Env):
@@ -356,6 +432,19 @@ class DoctorTests(Pihole):
             code = pb.main(["doctor"])
         self.assertEqual(code, 1)
         self.assertIn("  FIX   web page installed in %s (missing: pb/pb-core.js)" % self.tmp, out.getvalue())
+
+    def test_the_agent_for_reaching_the_box_from_away_has_its_line_after_the_scheduler(self):
+        os.makedirs(self.units)
+        with open(os.path.join(self.units, "sinko-remote.service"), "w") as fh:
+            fh.write("[Unit]\n")
+        with mock.patch.object(pb, "unit_state", lambda name, *a: {"active": True, "age": 50.0, "pid": 9, "restarts": 9}), \
+                mock.patch.object(pb, "remote_answers", lambda: "silent"):
+            code, out = self.run_doctor(FakeProbe())
+        lines = out.splitlines()
+        self.assertEqual(code, 0, "a warning, not a problem")
+        warn = next(i for i, l in enumerate(lines) if "reach from away" in l)
+        self.assertTrue(lines[warn].startswith("  WARN  "), lines[warn])
+        self.assertEqual(warn, next(i for i, l in enumerate(lines) if "sinko scheduler" in l) + 1)
 
     def test_with_pihole_unreachable_the_machine_checks_still_run(self):
         self.httpd.shutdown()

@@ -46,7 +46,8 @@ class Box(unittest.TestCase):
         builtin.start()
         self.addCleanup(builtin.stop)
         for patch in (mock.patch.object(pb, "default_route_ipv4", lambda: "192.168.1.50"),
-                      mock.patch.object(pb, "unit_active", lambda name: name == "avahi-daemon")):
+                      mock.patch.object(pb, "unit_active", lambda name: name == "avahi-daemon"),
+                      mock.patch.object(pb, "remote_ready", lambda: False)):     # this machine's port 8790 is not the test's
             patch.start()
             self.addCleanup(patch.stop)
         self.set_zone("Asia/Bahrain")
@@ -166,12 +167,15 @@ class ContentTests(Box):
             self.assertIs(pb.box_info({})["mdns"], False)
         self.assertIs(pb.box_info({}, mdns=False)["mdns"], False)
 
-    def test_remote_means_the_agent_runs_and_names_only_its_version_and_port(self):
+    def test_remote_means_the_agent_can_pair_now_and_names_only_its_version_and_port(self):
         # The app offers "Reach from away" only for a box whose box.json has remote {v:1, port} (proposals/sinko-remote-access.md):
-        # whether or not a phone is paired, and nothing about the phones.
-        with mock.patch.object(pb, "unit_active", lambda name: name in ("avahi-daemon", "sinko-remote")):
+        # whether or not a phone is paired, and nothing about the phones. Since 3.4.1 it means that the agent answers pairing and
+        # can pair a phone (remote_ready, tests/test_remote.py), not merely that its unit runs.
+        with mock.patch.object(pb, "remote_ready", lambda: True):
             self.assertEqual(pb.box_info({})["remote"], {"v": 1, "port": 8790})
-        self.assertIsNone(pb.box_info({})["remote"])
+        with mock.patch.object(pb, "remote_ready", lambda: False), \
+                mock.patch.object(pb, "unit_active", lambda name: name in ("avahi-daemon", "sinko-remote")):
+            self.assertIsNone(pb.box_info({})["remote"], "its unit runs, but it cannot pair")
         self.assertEqual(pb.box_info({}, remote=True)["remote"], {"v": 1, "port": pb.REMOTE_PORT})
         self.make_pb()
         pb.write_box_info({}, when=1000)
